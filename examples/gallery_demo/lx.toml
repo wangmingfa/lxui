@@ -8,4 +8,4 @@ path = "main.lx"
 
 [deps]
 lxui = { path = "../.." }
-lxpf = { path = "../../../lxpf" }
+lxpf = { git = "https://github.com/wangmingfa/lxpf.git", rev = "08efb689f8c6c92efbd799a0eb530d1f552ac8de" }
