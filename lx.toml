@@ -3,7 +3,7 @@ name = "lxui"
 version = "0.1.0"
 
 [deps]
-lxpf = { path = "../lxpf" }
+lxpf = { git = "https://github.com/wangmingfa/lxpf.git", rev = "08efb689f8c6c92efbd799a0eb530d1f552ac8de" }
 
 [[ffi]]
 source = "ffi/hot_abi.c"
