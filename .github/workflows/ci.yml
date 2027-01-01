@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: lx check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            arch: aarch64
+          - os: macos-15-intel
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 安装 lx 编译器（主仓最新 release）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/lx" "$RUNNER_TEMP/bin"
+          gh release download --repo wangmingfa/liuxing-lang \
+            --pattern "lx-*-macos-${{ matrix.arch }}.tar.gz" \
+            --dir "$RUNNER_TEMP/lx"
+          tar -xzf "$RUNNER_TEMP"/lx/lx-*.tar.gz -C "$RUNNER_TEMP/lx"
+          cp "$RUNNER_TEMP"/lx/lx-*/lx "$RUNNER_TEMP/bin/lx"
+          chmod +x "$RUNNER_TEMP/bin/lx"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/lx" --version
+
+      - name: 检查包源码
+        run: lx check .
+
+      - name: 构建 PNG 示例
+        run: lx run examples/png_demo/main.lx
