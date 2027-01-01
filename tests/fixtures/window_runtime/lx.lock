@@ -1,0 +1,14 @@
+# 由 lx 自动生成：依赖解析结果。改依赖后重新构建即可更新，不必手改。
+version = 1
+
+[[package]]
+name = "lxui"
+version = "0.1.0"
+path = "../../.."
+
+[[package]]
+name = "lxpf"
+version = "0.1.0"
+git = "https://github.com/wangmingfa/lxpf.git"
+rev = "08efb689f8c6c92efbd799a0eb530d1f552ac8de"
+commit = "08efb689f8c6c92efbd799a0eb530d1f552ac8de"

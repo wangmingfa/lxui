@@ -92,8 +92,8 @@ lx run examples/form_control_demo/main.lx
 # 组件画廊（Naive 风格：左侧分类菜单 + 右侧预览与示例代码，覆盖全部 95 个 DSL 控件；示例代码支持一键复制）
 lx run examples/gallery_demo/main.lx
 
-# lxui 回归
-cargo test -p lx --test lxui
+# lxui 回归（端到端测试为纯 lx，根目录执行）
+LX_BIN=/path/to/lx lx test tests/lxui_e2e.lx
 ```
 
 ### 声明式属性过渡（`<transition>`）
@@ -120,7 +120,7 @@ fn collapsing_panel(show_sidebar: bool): Widget {
 宿主每帧按 **build → `apply_transitions(state, prev, root, now_ms, motion)` → layout → dispatch → 绘制** 顺序调用，并在帧末把当前根树交接给下一帧的 `prev`（`prev = root`）。`prev` 是上一帧根值树：退场时从这里把消失节点的整棵子树零拷贝移入当前树的原父节点原下标处成为幽灵（`Widget.ghost`），继续参与布局与绘制（高度/间距平滑收缩、兄弟随布局重排），交互按禁用处理（命中测试跳过、焦点清除、无障碍隐藏），退场结束移除。`apply_transitions` 返回 `true` 表示仍有在途动画（含退场幽灵），宿主据此继续请求下一帧（如置 `InputState.repaint = true` 或自己的 `render_needed`）；同一逻辑帧只应调用一次（会从 `prev` 摘除退场子树）。`motion=false`（主题关闭动效）或时长为 0 时，入场/属性变化立即到位、退场直接移除不留幽灵；状态首帧直接落终态不播入场（`appear=true` 除外）；目标值变化从中途当前显示值补间，支持中途反向打断；退场中途重入从幽灵当前显示值继续补间，入场中途消失从当前显示值转退场；父子同时带退场时只最外层出幽灵。未列入 `prop` 的属性变化立即生效且不触发过渡；未挂 `transition` 的节点零开销。
 
 - **v1 边界**：不做 `delay` 与同一节点按属性分别配置时长/缓动（不同时长可嵌套多个 `<transition>`）；退场幽灵依赖宿主按约定交接 `prev`（不交接时退场退化为直接移除）；只有「父节点仍在当前树」的消失节点才出幽灵（整棵父节点消失则子树一并移除）；幽灵参与布局/绘制但交互按禁用、命中测试跳过、无障碍隐藏；`width`/`height` 只在两端都是固定像素（`w="..."`/`h="..."`）时插值，遇到 `w_fill`/`h_fill`/百分比直接到位；`left`/`top`/`right` 仅两端都显式设置时插值；`opacity`/`scale`/`translate_x`/`translate_y` 作为 `prop` 属性或 `enter`/`exit` 覆盖时，目标值仍需经 `style` 逃生舱设置（DSL 通用属性暂未暴露）；本版不自动接入 `dispatch` 的帧循环，使用 `run_stable*` 的宿主需自行在布局前调用并交接 `prev`。
-- **参考**：`examples/transition_demo/main.lx`（解析与默认值、宽/高/背景色/opacity/scale/translate/gap/offset/rounded/padding/inset 插值、中途打断、白名单过滤、像素渲染、motion 关闭、时长 0、轨道清理与 key 稳定身份、`enter`/`exit`/`appear`、退场幽灵参与布局与兄弟重排、中途重入、入场中消失、父子同退、幽灵不接收交互）；回归 `rust-tests/tests/lxui.rs::transition_demo_covers_dsl_implicit_animation`。
+- **参考**：`examples/transition_demo/main.lx`（解析与默认值、宽/高/背景色/opacity/scale/translate/gap/offset/rounded/padding/inset 插值、中途打断、白名单过滤、像素渲染、motion 关闭、时长 0、轨道清理与 key 稳定身份、`enter`/`exit`/`appear`、退场幽灵参与布局与兄弟重排、中途重入、入场中消失、父子同退、幽灵不接收交互）；回归 `tests/lxui_e2e.lx::transition_demo_covers_dsl_implicit_animation`。
 
 ### 非阻塞后台任务标准（`async_job.lx`）
 
@@ -130,7 +130,7 @@ fn collapsing_panel(show_sidebar: bool): Widget {
 - **任务模型与约定**：每类后台工作分配稳定 `slot`（同槽位同时只保留最新任务，新提交自动取消旧任务）；每次逻辑请求递增 `generation`，完成事件 `AsyncJobDone { slot, generation, state, output, error, exit_code }` 带回提交代次，UI 只在 `generation` 等于当前期望值时应用结果、丢弃过期结果；同槽位被覆盖或显式取消的任务不产生完成事件；`output` 按字节累积，`async_job_text(&done)` 在完成时统一 UTF-8 解码，避免分块切断多字节字符。
 - **API**：`new_async_jobs()`、`async_jobs_submit(jobs, slot, generation, command): bool`、`async_jobs_poll(jobs): Vec<AsyncJobDone>`（每帧调用；单任务每次最多 `ASYNC_JOB_READS_PER_POLL=16` 次非阻塞读，累计输出上限 `ASYNC_JOB_OUTPUT_LIMIT=8MB`，超限终止并标记失败；每个任务只完成一次）、`async_jobs_cancel_slot`、`async_jobs_cancel_all`、`async_jobs_running_count`、`async_jobs_slot_running`；状态常量 `ASYNC_JOB_RUNNING=0`/`ASYNC_JOB_DONE=1`/`ASYNC_JOB_FAILED=2`。取消/清理遵循 `cancel_slot`/`cancel_all` 不产生完成事件。
 - **宿主接入范式**：启动注册后端；交互动作只提交任务并置 loading（立即返回）；事件循环每轮调用 `poll_async_jobs` 并按当前 generation 应用结果、有变化则置 `render_needed`；有在途任务时缩短等待间隔（Linc 上限 8ms）；退出时取消全部任务。禁止在动作/绘制回调里同步等待结果。
-- **示例与回归**：`examples/async_job_demo/` 用假后端覆盖分块中文 UTF-8、多帧存活、同槽覆盖取消、显式取消、非零退出码、`cancel_all`、无后端/spawn 失败，输出 `async_job_demo=ok`；由 `rust-tests/tests/lxui.rs::async_job_demo_covers_nonblocking_standard` 回归。Linc Git 日志面板与提交详情接入见 Winc 复刻设计稿 §58。
+- **示例与回归**：`examples/async_job_demo/` 用假后端覆盖分块中文 UTF-8、多帧存活、同槽覆盖取消、显式取消、非零退出码、`cancel_all`、无后端/spawn 失败，输出 `async_job_demo=ok`；由 `tests/lxui_e2e.lx::async_job_demo_covers_nonblocking_standard` 回归。Linc Git 日志面板与提交详情接入见 Winc 复刻设计稿 §58。
 
 ### 通用耗时任务 API（`task.lx`）
 

@@ -1,0 +1,41 @@
+use lxui::app_runtime::run_app_window
+use lxui::app_runtime::WindowConfig
+use lxui::app_runtime::HostEvent
+use lxui::app_runtime::EventOutcome
+use lxui::app_runtime::TickResult
+use lxui::layout::BuildCtx
+use lxui::theme::ThemeRuntime
+use lxui::widget::Widget
+use lxui::style::Style
+
+#[derive(Hot)]
+struct WinState { ticks: i32 }
+
+fn view(ctx: &mut BuildCtx, st: &mut WinState, rt: &mut ThemeRuntime): Widget {
+    let _ = ctx
+    let _ = st
+    let _ = rt
+    return Widget::container(Style::default().w_fill().h_fill(), Vec::new())
+}
+
+fn on_event(st: &mut WinState, ev: &HostEvent): EventOutcome {
+    let _ = st
+    let _ = ev
+    return EventOutcome { redraw: false, quit: false }
+}
+
+fn on_tick(st: &mut WinState, now_ms: i64): TickResult {
+    let _ = now_ms
+    st.ticks = st.ticks + 1
+    let mut quit = false
+    if st.ticks >= 3 {
+        quit = true
+    }
+    return TickResult { redraw: st.ticks == 1, quit: quit, wait_ms: 1 }
+}
+
+fn main() {
+    let cfg = WindowConfig { title: "lxui smoke", width: 160, height: 100, x: None, y: None }
+    run_app_window(WinState { ticks: 0 }, view, on_event, on_tick, cfg)
+    println("window_loop=ok")
+}

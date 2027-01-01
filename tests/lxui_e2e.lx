@@ -1,0 +1,2069 @@
+// lxui 端到端回归（纯 lx）：用真实 lx 编译器运行 examples/ 下的示例并断言输出。
+//
+// 在 lxui 仓库根目录执行：
+//   LX_BIN=/path/to/lx lx test tests/lxui_e2e.lx
+// 不设 LX_BIN 时使用 PATH 中的 lx。v1 仅 POSIX（spawn_process 依赖 fork/exec）。
+//
+// 覆盖渲染核心（几何/颜色/位图/光栅/路径/PNG 编解码）、框架骨架
+// （Style/Theme/Id/Widget/布局求解）、全部示例与阶段 8 对拍回归。
+
+use core::file::create_dir_all
+use core::file::is_file
+use core::file::read_bytes
+use core::file::read_to_string
+use core::file::remove_file
+
+struct RunResult {
+    code: i32,
+    stdout: str,
+    stderr: str,
+}
+
+/// POSIX shell 单引号转义：把 s 包成一段可安全拼进 sh -c 脚本的字面量。
+fn sh_quote(s: str): str {
+    let parts: Vec<str> = s.split("'").collect()
+    return "'" + parts.join("'\\''") + "'"
+}
+
+/// 启动 /bin/sh 执行脚本并等它退出，返回退出码。
+fn shell_run(script: str): i32 {
+    let h = spawn_process("/bin/sh", vec_of("-c", script), false) or { let m = e; panic("启动 /bin/sh 失败: " + m) }
+    let code = proc_wait(h) or { let m = e; panic("等待子进程失败: " + m) }
+    return code
+}
+
+fn repo_root(): str {
+    let configured = env("LXUI_REPO_ROOT").unwrap_or("")
+    if configured.len() > 0usize {
+        return configured
+    }
+    let base = env("TMPDIR").unwrap_or("/tmp")
+    let probe = base + "/lx-lxui-e2e-pwd-" + to_string(random()) + ".txt"
+    let code = shell_run("pwd -P > " + sh_quote(probe))
+    if code != 0i32 {
+        panic("无法获取当前工作目录")
+    }
+    let got = read_to_string(probe) or { panic("读取 pwd 输出失败: " + probe) }
+    let _ = remove_file(probe) or { let _ = e; {} }
+    return got.trim_end()
+}
+
+fn temp_dir(tag: str): str {
+    let base = env("TMPDIR").unwrap_or("/tmp")
+    let dir = base + "/lx-lxui-e2e-" + tag + "-" + to_string(random())
+    let _ = shell_run("rm -rf " + sh_quote(dir))
+    create_dir_all(dir) or { let m = e; panic("创建临时目录失败: " + dir + ": " + m) }
+    return dir
+}
+
+fn cleanup_dir(dir: str) {
+    let _ = shell_run("rm -rf " + sh_quote(dir))
+}
+
+fn split_lines(s: str): Vec<str> {
+    let mut out: Vec<str> = Vec::new()
+    if s.len() == 0usize {
+        return out
+    }
+    let mut t = s
+    if t.ends_with("\n") {
+        t = t[0..(t.len() - 1usize)]
+    }
+    let parts: Vec<str> = t.split("\n").collect()
+    let mut i = 0usize
+    while i < parts.len() {
+        let mut line = parts[i]
+        if line.ends_with("\r") {
+            line = line[0..(line.len() - 1usize)]
+        }
+        out.push(line)
+        i = i + 1usize
+    }
+    return out
+}
+
+fn lx_cache_root(): str {
+    let cur = env("LX_CACHE_ROOT").unwrap_or("")
+    if cur.len() > 0usize {
+        return cur
+    }
+    let xdg = env("XDG_CACHE_HOME").unwrap_or("")
+    if xdg.len() > 0usize {
+        return xdg + "/lx"
+    }
+    let home = env("HOME").unwrap_or("")
+    if home.len() > 0usize {
+        return home + "/.cache/lx"
+    }
+    return env("TMPDIR").unwrap_or("/tmp") + "/lx-cache"
+}
+
+/// 运行 lx：在 cwd 里执行 `env <env_unset/-u> <env_set/K=V> $LX_BIN <args...>`，
+/// stdout/stderr 分别落到临时文件再读回（纯 core：core::file + spawn_process）。
+fn run_lx(cwd: str, args: Vec<str>, env_set: Vec<str>, env_unset: Vec<str>): RunResult {
+    let base = env("TMPDIR").unwrap_or("/tmp")
+    let tag = to_string(random())
+    let out_path = base + "/lx-lxui-e2e-out-" + tag + ".txt"
+    let err_path = base + "/lx-lxui-e2e-err-" + tag + ".txt"
+    let lx_bin = env("LX_BIN").unwrap_or("lx")
+    let mut cmd = sh_quote(lx_bin)
+    let mut i = 0usize
+    while i < args.len() {
+        cmd = cmd + " " + sh_quote(args[i])
+        i = i + 1usize
+    }
+    let mut env_prefix = ""
+    i = 0usize
+    while i < env_unset.len() {
+        env_prefix = env_prefix + " -u " + env_unset[i]
+        i = i + 1usize
+    }
+    i = 0usize
+    while i < env_set.len() {
+        let item = env_set[i]
+        let eq = item.index_of("=")
+        if eq > 0i64 {
+            let key = item[0..(eq as usize)]
+            let val = item[((eq + 1i64) as usize)..]
+            env_prefix = env_prefix + " " + key + "=" + sh_quote(val)
+        }
+        i = i + 1usize
+    }
+    env_prefix = env_prefix + " LX_CACHE_ROOT=" + sh_quote(lx_cache_root())
+    let script = "cd " + sh_quote(cwd) + " || exit 97\nenv" + env_prefix + " " + cmd + " > " + sh_quote(out_path) + " 2> " + sh_quote(err_path) + "\ns=$?\nexit $s\n"
+    let code = shell_run(script)
+    if code == 97i32 {
+        panic("无法进入工作目录: " + cwd)
+    }
+    let out = read_to_string(out_path) or { panic("读取 stdout 文件失败: " + out_path) }
+    let err = read_to_string(err_path) or { panic("读取 stderr 文件失败: " + err_path) }
+    let _ = remove_file(out_path) or { let _ = e; {} }
+    let _ = remove_file(err_path) or { let _ = e; {} }
+    return RunResult { code: code, stdout: out, stderr: err }
+}
+
+fn assert_stdout_lines(label: str, res: RunResult, expected: Vec<str>) {
+    if res.code != 0i32 {
+        panic(label + " 失败（退出码 " + to_string(res.code as i64) + "）\nstdout:\n" + res.stdout + "\nstderr:\n" + res.stderr)
+    }
+    let actual = split_lines(res.stdout)
+    if actual.len() != expected.len() {
+        panic(label + " stdout 行数不符：期望 " + to_string(expected.len() as i64) + " 行，实际 " + to_string(actual.len() as i64) + " 行\nstdout:\n" + res.stdout + "\nstderr:\n" + res.stderr)
+    }
+    let mut i = 0usize
+    while i < expected.len() {
+        if actual[i] != expected[i] {
+            panic(label + " stdout 第 " + to_string((i + 1usize) as i64) + " 行不符\n期望: " + expected[i] + "\n实际: " + actual[i] + "\nstdout:\n" + res.stdout + "\nstderr:\n" + res.stderr)
+        }
+        i = i + 1usize
+    }
+}
+
+/// 跑 examples/<demo>/main.lx，断言退出码 0 且 stdout 逐行等于 expected。
+fn demo_stdout_lines(tag: str, demo_rel: str, expected: Vec<str>) {
+    let dir = temp_dir(tag)
+    let demo = repo_root() + "/" + demo_rel
+    let res = run_lx(dir, vec_of("run", demo), vec_of(), vec_of())
+    assert_stdout_lines(tag, res, expected)
+    cleanup_dir(dir)
+}
+
+fn assert_any_line_prefix(label: str, res: RunResult, prefix: str) {
+    if res.code != 0i32 {
+        panic(label + " 失败（退出码 " + to_string(res.code as i64) + "）\nstdout:\n" + res.stdout + "\nstderr:\n" + res.stderr)
+    }
+    let lines = split_lines(res.stdout)
+    let mut i = 0usize
+    while i < lines.len() {
+        if lines[i].starts_with(prefix) {
+            return
+        }
+        i = i + 1usize
+    }
+    panic(label + " stdout 不符合预期（缺少前缀 " + prefix + "）\nstdout:\n" + res.stdout + "\nstderr:\n" + res.stderr)
+}
+
+fn crc32(bytes: &[u8]): i64 {
+    let mut c: i64 = 0xFFFFFFFFi64
+    let n = bytes.len()
+    let mut i = 0usize
+    while i < n {
+        c = c ^ (bytes[i] as i64)
+        let mut b = 0
+        while b < 8 {
+            if (c & 1i64) != 0i64 {
+                c = 0xEDB88320i64 ^ (c >> 1i64)
+            } else {
+                c = c >> 1i64
+            }
+            b = b + 1
+        }
+        i = i + 1usize
+    }
+    return c ^ 0xFFFFFFFFi64
+}
+
+fn be32(bytes: &[u8], at: usize): i64 {
+    return ((bytes[at] as i64) << 24i64) | ((bytes[at + 1usize] as i64) << 16i64) | ((bytes[at + 2usize] as i64) << 8i64) | (bytes[at + 3usize] as i64)
+}
+
+fn field_value(lines: &Vec<str>, label: str, key: str, stdout: str): str {
+    let prefix = "s=" + label + " "
+    let keypat = key + "="
+    let mut line = ""
+    let mut found = false
+    let mut i = 0usize
+    while i < lines.len() {
+        if lines[i].starts_with(prefix) && lines[i].contains(key) {
+            line = lines[i]
+            found = true
+            break
+        }
+        i = i + 1usize
+    }
+    if !found {
+        panic("缺行 s=" + label + " ... " + key + "\n" + stdout)
+    }
+    let toks = line.split_whitespace()
+    let mut j = 0usize
+    while j < toks.len() {
+        if toks[j].starts_with(keypat) {
+            match toks[j].split_once("=") {
+                Some(pair) => { return pair.1 }
+                None => {}
+            }
+        }
+        j = j + 1usize
+    }
+    panic("缺字段 " + key + " @ " + line)
+    return ""
+}
+
+fn field_i64(lines: &Vec<str>, label: str, key: str, stdout: str): i64 {
+    let raw = field_value(lines, label, key, stdout)
+    return raw.to_i64_radix(10u32).unwrap_or(-1i64)
+}
+
+fn assert_field(lines: &Vec<str>, label: str, key: str, want: str, stdout: str) {
+    let got = field_value(lines, label, key, stdout)
+    if got != want {
+        panic("字段不符 s=" + label + " " + key + ": 期望 " + want + "，实际 " + got + "\nstdout:\n" + stdout)
+    }
+}
+
+#[test]
+fn png_demo_renders_and_encodes_valid_png() {
+    let dir = temp_dir("png_demo")
+    let demo = repo_root() + "/examples/png_demo/main.lx"
+    let res = run_lx(dir, vec_of("run", demo), vec_of(), vec_of())
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("diff=1,2,1,1")
+    expected.push("lxui=0.1.0")
+    expected.push("frame=160x120")
+    expected.push("png_bytes=913")
+    expected.push("png_written=lxui_render.png")
+    assert_stdout_lines("png_demo", res, expected)
+
+    let png = read_bytes(dir + "/lxui_render.png") or { panic("读取 lxui_render.png 失败") }
+    if png.len() != 913usize {
+        panic("PNG 字节数不符: " + to_string(png.len() as i64))
+    }
+    if png[0] != 137u8 || png[1] != 80u8 || png[2] != 78u8 || png[3] != 71u8 || png[4] != 13u8 || png[5] != 10u8 || png[6] != 26u8 || png[7] != 10u8 {
+        panic("PNG 签名错误")
+    }
+    let mut pos = 8usize
+    let mut tags: Vec<str> = Vec::new()
+    while pos < png.len() {
+        let chunk_len = be32(&png[pos..(pos + 4usize)], 0usize) as usize
+        let mut cs: Vec<char> = Vec::new()
+        cs.push(png[pos + 4usize] as char)
+        cs.push(png[pos + 5usize] as char)
+        cs.push(png[pos + 6usize] as char)
+        cs.push(png[pos + 7usize] as char)
+        let tag = str::from_chars(cs)
+        let crc_at = pos + 8usize + chunk_len
+        let stored = be32(&png[crc_at..(crc_at + 4usize)], 0usize)
+        let computed = crc32(&png[(pos + 4usize)..crc_at])
+        if stored != computed {
+            panic("chunk CRC 错误: " + tag)
+        }
+        if tag == "IHDR" {
+            let data = &png[(pos + 8usize)..(pos + 8usize + chunk_len)]
+            if data.len() != 13usize {
+                panic("IHDR 长度不为 13")
+            }
+            if be32(data, 0usize) != 160i64 {
+                panic("IHDR 宽度不为 160")
+            }
+            if be32(data, 4usize) != 120i64 {
+                panic("IHDR 高度不为 120")
+            }
+            if data[8] != 8u8 {
+                panic("位深不为 8")
+            }
+            if data[9] != 3u8 {
+                panic("颜色类型不为调色板(3)")
+            }
+        }
+        tags.push(tag)
+        pos = pos + 12usize + chunk_len
+    }
+    if pos != png.len() {
+        panic("PNG chunk 边界不齐")
+    }
+    if tags.len() != 4usize || tags[0] != "IHDR" || tags[1] != "PLTE" || tags[2] != "IDAT" || tags[3] != "IEND" {
+        panic("PNG chunk 顺序不符")
+    }
+    cleanup_dir(dir)
+}
+
+#[test]
+fn bmp_gif_demo_decodes_dimensions_and_pixels() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("bmp_dims=2x2")
+    expected.push("bmp=ok")
+    expected.push("gif_dims=2x2")
+    expected.push("gif=ok")
+    demo_stdout_lines("bmp_gif_demo_decodes_dimensions_and_pixels", "examples/bmp_gif_demo/main.lx", expected)
+}
+
+#[test]
+fn jpeg_demo_decodes_baseline_fixtures() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("jpeg_dims=8x8")
+    expected.push("jpeg444=ok")
+    expected.push("jpeg420=ok")
+    expected.push("jpeg_bad=ok")
+    demo_stdout_lines("jpeg_demo_decodes_baseline_fixtures", "examples/jpeg_demo/main.lx", expected)
+}
+
+#[test]
+fn text_demo_grapheme_clusters_match_uax29_subset() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("lxui=0.1.0")
+    expected.push("ascii=[1][1][1]")
+    expected.push("ascii_n=3")
+    expected.push("combining=[2][1]")
+    expected.push("combining_n=2")
+    expected.push("crlf=[1][2][1]")
+    expected.push("crlf_n=3")
+    expected.push("emoji_skin=[1][2][1]")
+    expected.push("emoji_skin_n=3")
+    expected.push("zwj_family=[5]")
+    expected.push("zwj_family_n=1")
+    expected.push("flags=[2][2]")
+    expected.push("flags_n=2")
+    expected.push("hangul=[2]")
+    expected.push("hangul_n=1")
+    expected.push("empty=")
+    expected.push("empty_n=0")
+    expected.push("prepend=[2]")
+    expected.push("prepend_n=1")
+    expected.push("zwj_extend=[4]")
+    expected.push("zwj_extend_n=1")
+    expected.push("ri_odd=[2][1]")
+    expected.push("ri_odd_n=2")
+    expected.push("multi_extend=[3]")
+    expected.push("multi_extend_n=1")
+    expected.push("double_crlf=[2][2]")
+    expected.push("double_crlf_n=2")
+    expected.push("count_abc=3")
+    expected.push("count_family=1")
+    demo_stdout_lines("text_demo_grapheme_clusters_match_uax29_subset", "examples/text_demo/main.lx", expected)
+}
+
+#[test]
+fn bidi_demo_matches_unicode_official_anchors() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("strong_lv=[0 0 0 0 0 ]")
+    expected.push("strong_order=[0 1 2 3 4 ]")
+    expected.push("arabic_lv=[0 0 0 0 0 0 0 0 0 1 1 1 0 0 1 1 1 ]")
+    expected.push("arabic_order=[0 1 2 3 4 5 6 7 8 11 10 9 12 13 16 15 14 ]")
+    expected.push("digit_lv=[0 0 0 0 ]")
+    expected.push("digit_order=[0 1 2 3 ]")
+    expected.push("nsm_lv=[2 2 2 2 2 ]")
+    expected.push("nsm_order=[0 1 2 3 4 ]")
+    expected.push("explicit_lv=[x 2 x 4 x 2 6 2 x 4 x 2 x ]")
+    expected.push("explicit_order=[1 3 5 6 7 9 11 ]")
+    expected.push("isolate_lv=[1 1 x 1 1 ]")
+    expected.push("isolate_order=[4 3 1 0 ]")
+    expected.push("rtl_lv=[2 2 2 1 1 2 2 2 1 1 1 1 1 1 1 1 1 ]")
+    expected.push("rtl_order=[16 15 14 13 12 11 10 9 8 5 6 7 4 3 0 1 2 ]")
+    expected.push("str_ltr=abc")
+    demo_stdout_lines("bidi_demo_matches_unicode_official_anchors", "examples/bidi_demo/main.lx", expected)
+}
+
+#[test]
+fn widget_demo_layout_group_constructors_print_expected_styles() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("row_dir=Row row_gap=8 row_wrap=false row_cols=0 row_both=false")
+    expected.push("column_dir=Column column_gap=8 column_wrap=false column_cols=0 column_both=false")
+    expected.push("flow_dir=Row flow_gap=8 flow_wrap=true flow_cols=0 flow_both=false")
+    expected.push("grid_dir=Row grid_gap=8 grid_wrap=true grid_cols=3 grid_both=false")
+    expected.push("grid_cols_dir=Row grid_cols_gap=0 grid_cols_wrap=true grid_cols_cols=3 grid_cols_both=false")
+    expected.push("stack_dir=Stack stack_gap=0 stack_wrap=false stack_cols=0 stack_both=false")
+    expected.push("card_dir=Column card_gap=8 card_wrap=false card_cols=0 card_both=false")
+    expected.push("scroll_dir=Column scroll_gap=0 scroll_wrap=false scroll_cols=0 scroll_both=true")
+    expected.push("overlay_dir=Column overlay_gap=0 overlay_wrap=false overlay_cols=0 overlay_both=false")
+    expected.push("resizable_dir=Column resizable_gap=0 resizable_wrap=false resizable_cols=0 resizable_both=false")
+    expected.push("available_width_dir=Column available_width_gap=0 available_width_wrap=false available_width_cols=0 available_width_both=false")
+    expected.push("segmented_dir=Row segmented_gap=0 segmented_wrap=false segmented_cols=0 segmented_both=false")
+    expected.push("steps_dir=Column steps_gap=0 steps_wrap=false steps_cols=0 steps_both=false")
+    expected.push("breadcrumb_dir=Row breadcrumb_gap=8 breadcrumb_wrap=false breadcrumb_cols=0 breadcrumb_both=false")
+    expected.push("sep_ok")
+    expected.push("spacer_w=Fixed spacer_h=Fixed")
+    expected.push("row_kind=68")
+    expected.push("column_kind=69")
+    expected.push("flow_kind=70")
+    expected.push("grid_kind=71")
+    expected.push("stack_kind=72")
+    expected.push("card_kind=73")
+    expected.push("scroll_kind=74")
+    expected.push("overlay_kind=75")
+    expected.push("resizable_kind=57")
+    expected.push("available_width_kind=58")
+    expected.push("segmented_kind=59")
+    expected.push("steps_kind=60")
+    expected.push("breadcrumb_kind=61")
+    demo_stdout_lines("widget_demo_layout_group_constructors_print_expected_styles", "examples/widget_demo/main.lx", expected)
+}
+
+#[test]
+fn text_widget_demo_display_group_constructors_print_expected_contents() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("heading_text=Hello")
+    expected.push("title_text=Title")
+    expected.push("icon_src=save")
+    expected.push("avatar_src=me.png")
+    expected.push("badge_text=New")
+    expected.push("badge_kind=26")
+    expected.push("alert_text=Disk full")
+    expected.push("alert_kind=27")
+    expected.push("kbd_text=Ctrl+C")
+    expected.push("kbd_kind=28")
+    expected.push("skeleton_w=Fixed Fixed kind=13")
+    expected.push("spinner_size=Fixed kind=12")
+    expected.push("progress=70/100 kind=11")
+    expected.push("empty_text=No items")
+    expected.push("empty_kind=29")
+    demo_stdout_lines("text_widget_demo_display_group_constructors_print_expected_contents", "examples/text_widget_demo/main.lx", expected)
+}
+
+#[test]
+fn input_widget_demo_control_group_constructors_print_expected_contents() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("button_label=Save")
+    expected.push("button_kind=24")
+    expected.push("toggle_label=On")
+    expected.push("toggle_kind=25")
+    expected.push("toggle_group_children=1")
+    expected.push("toggle_group_kind=62")
+    expected.push("checkbox_ok")
+    expected.push("radio_group_children=1")
+    expected.push("radio_group_kind=63")
+    expected.push("slider_w=Fixed")
+    expected.push("slider_kind=9")
+    expected.push("range_slider_w=Fixed")
+    expected.push("range_slider_kind=10")
+    expected.push("color_picker_w=Fixed")
+    expected.push("color_picker_kind=14")
+    expected.push("number_input=0")
+    expected.push("number_input_kind=20")
+    expected.push("text_input=name")
+    expected.push("text_input_kind=18")
+    expected.push("textarea=body")
+    expected.push("textarea_kind=19")
+    expected.push("select=opt")
+    expected.push("select_kind=21")
+    expected.push("combobox=pick")
+    expected.push("combobox_kind=22")
+    expected.push("date_picker_w=Fixed")
+    expected.push("date_picker_kind=15")
+    expected.push("date_range_picker_w=Fixed")
+    expected.push("date_range_picker_kind=16")
+    expected.push("calendar_w=Fixed")
+    expected.push("calendar_kind=17")
+    expected.push("time_input=12:00")
+    expected.push("time_input_kind=23")
+    expected.push("tabs_children=1")
+    expected.push("tabs_kind=64")
+    expected.push("sidebar_item=Home")
+    expected.push("sidebar_item_kind=36")
+    expected.push("sidebar_item_active=Home")
+    expected.push("collapsible_children=1")
+    expected.push("collapsible_kind=65")
+    expected.push("accordion_children=1")
+    expected.push("accordion_kind=66")
+    expected.push("form_children=1")
+    expected.push("form_kind=67")
+    expected.push("field_children=1")
+    expected.push("field_label=Name")
+    expected.push("field_kind=37")
+    demo_stdout_lines("input_widget_demo_control_group_constructors_print_expected_contents", "examples/input_widget_demo/main.lx", expected)
+}
+
+#[test]
+fn overlay_widget_demo_menu_group_constructors_print_expected_contents() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("popover_children=1")
+    expected.push("popover_kind=48")
+    expected.push("popover_arrow_kind=48")
+    expected.push("dialog_children=1")
+    expected.push("dialog_title=Confirm")
+    expected.push("dialog_kind=38")
+    expected.push("alert_dialog_children=1")
+    expected.push("alert_dialog_title=Warn")
+    expected.push("alert_dialog_kind=39")
+    expected.push("sheet_children=1")
+    expected.push("sheet_kind=49")
+    expected.push("drawer_children=1")
+    expected.push("drawer_kind=50")
+    expected.push("drawer_side=left")
+    expected.push("dropdown_menu_children=1")
+    expected.push("dropdown_menu_kind=51")
+    expected.push("context_menu_children=1")
+    expected.push("context_menu_kind=52")
+    expected.push("menu_bar_children=1")
+    expected.push("menu_bar_kind=53")
+    expected.push("menu_children=1")
+    expected.push("menu_kind=54")
+    expected.push("menu_item=Open")
+    expected.push("menu_item_kind=30")
+    expected.push("submenu=More")
+    expected.push("submenu_kind=31")
+    expected.push("menu_label=File")
+    expected.push("menu_label_kind=32")
+    expected.push("menu_separator_ok")
+    expected.push("menu_separator_kind=33")
+    expected.push("toast=Saved")
+    expected.push("toast_kind=34")
+    expected.push("tooltip=Click here")
+    expected.push("tooltip_kind=35")
+    expected.push("hover_card_children=1")
+    expected.push("hover_card_kind=55")
+    expected.push("floating_panel_children=1")
+    expected.push("floating_panel_kind=56")
+    expected.push("floating_panel_title=Panel")
+    expected.push("floating_panel_title_kind=56")
+    demo_stdout_lines("overlay_widget_demo_menu_group_constructors_print_expected_contents", "examples/overlay_widget_demo/main.lx", expected)
+}
+
+#[test]
+fn data_widget_demo_data_group_constructors_print_expected_contents() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("list_children=2 list_dir=Column")
+    expected.push("keyed_list_children=2")
+    expected.push("table_children=2")
+    expected.push("table_column_children=2")
+    expected.push("tree_children=2")
+    expected.push("tree_item_children=2")
+    expected.push("pagination_children=2 pagination_dir=Row")
+    expected.push("description_list_children=2")
+    expected.push("list_kind=40")
+    expected.push("keyed_list_kind=41")
+    expected.push("table_kind=42")
+    expected.push("table_column_kind=43")
+    expected.push("tree_kind=44")
+    expected.push("tree_item_kind=45")
+    expected.push("pagination_kind=46")
+    expected.push("description_list_kind=47")
+    expected.push("table_column_title=Name")
+    expected.push("tree_item_label=Root")
+    demo_stdout_lines("data_widget_demo_data_group_constructors_print_expected_contents", "examples/data_widget_demo/main.lx", expected)
+}
+
+#[test]
+fn custom_widget_demo_self_draw_group_constructors_print_expected_contents() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("canvas_w=Fixed canvas_h=Fixed")
+    expected.push("painter_w=Fixed painter_h=Fixed")
+    expected.push("custom_key=42")
+    expected.push("painter_selfdraw=true")
+    demo_stdout_lines("custom_widget_demo_self_draw_group_constructors_print_expected_contents", "examples/custom_widget_demo/main.lx", expected)
+}
+
+#[test]
+fn gallery_demo_six_groups_widgets_layout_and_prints_expected_rects() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("gallery_nodes=27")
+    expected.push("root=320x480")
+    demo_stdout_lines("gallery_demo_six_groups_widgets_layout_and_prints_expected_rects", "examples/gallery/main.lx", expected)
+}
+
+#[test]
+fn hello_demo_minimal_ui_layouts_and_prints_expected_rects() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("hello_nodes=3")
+    expected.push("root=320x200")
+    demo_stdout_lines("hello_demo_minimal_ui_layouts_and_prints_expected_rects", "examples/hello/main.lx", expected)
+}
+
+#[test]
+fn catalog_demo_component_catalog_layouts_and_prints_expected_rects() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("catalog_nodes=26")
+    expected.push("root=320x480")
+    demo_stdout_lines("catalog_demo_component_catalog_layouts_and_prints_expected_rects", "examples/catalog/main.lx", expected)
+}
+
+#[test]
+fn list_demo_data_list_layouts_and_prints_expected_rects() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("list_nodes=20")
+    expected.push("root=320x480")
+    demo_stdout_lines("list_demo_data_list_layouts_and_prints_expected_rects", "examples/list/main.lx", expected)
+}
+
+#[test]
+fn canvas_demo_self_draw_layouts_and_prints_expected_rects() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("canvas_nodes=5")
+    expected.push("root=320x480")
+    demo_stdout_lines("canvas_demo_self_draw_layouts_and_prints_expected_rects", "examples/canvas/main.lx", expected)
+}
+
+#[test]
+fn icons_demo_icon_grid_layouts_and_prints_expected_rects() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("icons_nodes=9")
+    expected.push("root=320x120")
+    expected.push("table=count=326|check=36|arrow=12|shield=243|log_in=175|code=54|nope=-1|home=true|png=false|paths=1|none=true")
+    expected.push("paint=0,0,0,255|0,0,0,255|255,255,255,255")
+    expected.push("paint_new=0,0,0,255|255,255,255,255")
+    expected.push("paint_x=0,0,0,255|255,255,255,255")
+    expected.push("render=24,24,27,255|255,255,255,255|109,109,118,255")
+    demo_stdout_lines("icons_demo_icon_grid_layouts_and_prints_expected_rects", "examples/icons/main.lx", expected)
+}
+
+#[test]
+fn theme_demo_light_dark_layouts_and_prints_expected_rects() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("theme_nodes=9")
+    expected.push("root=320x200")
+    demo_stdout_lines("theme_demo_light_dark_layouts_and_prints_expected_rects", "examples/theme/main.lx", expected)
+}
+
+#[test]
+fn windows_demo_dialogs_layouts_and_prints_expected_rects() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("windows_nodes=10")
+    expected.push("root=320x240")
+    demo_stdout_lines("windows_demo_dialogs_layouts_and_prints_expected_rects", "examples/windows/main.lx", expected)
+}
+
+#[test]
+fn overlay_demo_floating_layouts_and_prints_expected_rects() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("overlay_nodes=6")
+    expected.push("root=320x160")
+    demo_stdout_lines("overlay_demo_floating_layouts_and_prints_expected_rects", "examples/overlay/main.lx", expected)
+}
+
+#[test]
+fn i18n_demo_locale_plural_message_table_and_layouts() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("lang(en-US)=en/region=US")
+    expected.push("lang(zh-Hans-CN)=zh/region=CN")
+    expected.push("lang(fr)=fr/region=")
+    expected.push("plural(en,1)=one plural(en,2)=other")
+    expected.push("plural(zh,1)=other plural(zh,2)=other")
+    expected.push("plural(fr,0)=one plural(fr,1)=one plural(fr,2)=other")
+    expected.push("plural(ru,1)=one plural(ru,3)=few plural(ru,11)=many")
+    expected.push("plural(pl,1)=one plural(pl,3)=few plural(pl,5)=many")
+    expected.push("plural(cs,1)=one plural(cs,3)=few plural(cs,5)=other")
+    expected.push("plural(ar,0)=zero plural(ar,1)=one plural(ar,2)=two plural(ar,3)=few plural(ar,11)=many plural(ar,100)=other")
+    expected.push("t(en-US,greeting)=Hello, Alice!")
+    expected.push("t(ru,greeting)=Privet, Alice!")
+    expected.push("t(zh-CN,greeting)=Hello, Alice!")
+    expected.push("t(missing-key)=no.such.key")
+    expected.push("tn(en,3)=3 items")
+    expected.push("tn(ru,1)=3 element")
+    expected.push("tn(ru,3)=3 elementa")
+    expected.push("tn(ru,11)=3 elementov")
+    expected.push("tn(ar,0)=no items")
+    expected.push("tn(ar,2)=two items")
+    expected.push("i18n_nodes=5")
+    expected.push("root=320x160")
+    demo_stdout_lines("i18n_demo_locale_plural_message_table_and_layouts", "examples/i18n/main.lx", expected)
+}
+
+#[test]
+fn dsl_demo_declarative_tags_bindings_and_layouts() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("[5]")
+    expected.push("  [0] Profile")
+    expected.push("  [2]")
+    expected.push("    [0] Hello, Alice")
+    expected.push("    [0] Admin")
+    expected.push("  [2]")
+    expected.push("    [0] Save")
+    expected.push("    [0] Cancel")
+    expected.push("  [0]")
+    expected.push("  [2]")
+    expected.push("    [0]")
+    expected.push("    [0]")
+    expected.push("page_roots=1")
+    expected.push("list_children=2")
+    expected.push("spread_roots=2")
+    expected.push("nodes=12")
+    expected.push("root=320x200")
+    expected.push("dsl image fit=true sampling=true default=true")
+    expected.push("dsl style dir=row w=true h=true pad=6/4 gap=2 abs=true pos=10,20 off=1,2 rad=6 bg=true clip=true fw=600 ff=1 kids=2")
+    expected.push("dsl style boxed w=true rad=4 icon=true color=true")
+    expected.push("dsl style_escape dir=row w=true pl=7 pt=3")
+    expected.push("dsl style_tags button=true/true input=true radio=true")
+    expected.push("dsl canvas on_paint=true w=true bg=true rad=3")
+    demo_stdout_lines("dsl_demo_declarative_tags_bindings_and_layouts", "examples/dsl/main.lx", expected)
+}
+
+#[test]
+fn linebreak_demo_uax14_rules_and_rich_text_wrap() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("lxui=0.1.0")
+    expected.push("cls_A=17")
+    expected.push("cls_space=4")
+    expected.push("cls_dot=12")
+    expected.push("cls_9=21")
+    expected.push("cls_han=19")
+    expected.push("cls_lf=2")
+    expected.push("cls_comb=23")
+    expected.push("r_AL_AL=false")
+    expected.push("r_AL_SP=false")
+    expected.push("r_SP_AL=true")
+    expected.push("r_ID_ID=true")
+    expected.push("r_NU_NS=false")
+    expected.push("breaks_hi_there=1")
+    expected.push("breaks_han=3")
+    expected.push("breaks_nospace=0")
+    expected.push("first_break_off=3")
+    expected.push("wrap_words_n=2")
+    expected.push("wrap_words_0_chars=6")
+    expected.push("wrap_words_1_chars=5")
+    expected.push("wrap_nospace_n=2")
+    expected.push("wrap_nospace_0_chars=3")
+    expected.push("wrap_nospace_1_chars=3")
+    expected.push("wrap_han_n=2")
+    expected.push("wrap_han_0_chars=2")
+    expected.push("wrap_han_1_chars=2")
+    expected.push("rich_text_nl=12")
+    expected.push("rich_text_has_nl=true")
+    expected.push("dsl_rich_has_nl=true")
+    demo_stdout_lines("linebreak_demo_uax14_rules_and_rich_text_wrap", "examples/linebreak_demo/main.lx", expected)
+}
+
+#[test]
+fn framework_demo_layouts_and_prints_expected_rects() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("accent=37,99,235")
+    expected.push("dark_accent=59,130,246")
+    expected.push("theme_custom=255,36,48")
+    expected.push("style_ok=true")
+    expected.push("id_root=11400714819323198485")
+    expected.push("root=200x120")
+    expected.push("header=8,8,184,20")
+    expected.push("h1=8,13,20,10")
+    expected.push("h2=32,13,126,10")
+    expected.push("h3=162,13,30,10")
+    expected.push("body=8,34,184,78")
+    expected.push("left=8,34,90,78")
+    expected.push("right=102,34,90,78")
+    expected.push("ids_found=true")
+    expected.push("render_ok=true")
+    expected.push("grid=5,5,44,10")
+    expected.push("grid_span=5,19,92,10")
+    expected.push("grid_wrap=101,19,44,10")
+    expected.push("overlay=126,46,20,10")
+    expected.push("pairs=10,10,12,50,64,246")
+    expected.push("pairs_stacked=120,28,60,16,120")
+    expected.push("below=10,44,80,30,60")
+    expected.push("float=340,260,160,130,200,100,0,80")
+    expected.push("pin=186,14,14,96")
+    expected.push("scroll=-30,-8,50,42")
+    expected.push("scroll_scaled=-15,7")
+    expected.push("breaks=48,52,18,100")
+    expected.push("baseline=20,0,5")
+    expected.push("wrap_leaf=80,50")
+    expected.push("ihit=1 ihover=1,1")
+    expected.push("iclick=1,1,1,1,1")
+    expected.push("idbl=1,2")
+    expected.push("isec=1,1")
+    expected.push("iwheel=1")
+    expected.push("ikey=1,1,1")
+    expected.push("itab=1,true iresp=1,1,1,1")
+    expected.push("istable=2,2,1")
+    demo_stdout_lines("framework_demo_layouts_and_prints_expected_rects", "examples/framework_demo/main.lx", expected)
+}
+
+/// P11 文本 shaping：HarfBuzz 字形/合字（本机无 Geneva.ttf 或 libharfbuzz 时跳过）。
+#[test]
+fn shaping_demo_harfbuzz_glyphs_and_ligatures() {
+    let font = "/System/Library/Fonts/Geneva.ttf"
+    if !is_file(font) {
+        println("跳过：本机无 Geneva.ttf（shaping demo 需要真实字体）")
+        return
+    }
+    let dir = temp_dir("shaping")
+    let demo = repo_root() + "/examples/shaping_demo/main.lx"
+    let res = run_lx(dir, vec_of("run", demo), vec_of(), vec_of())
+    if res.code != 0i32 {
+        let all = res.stdout + "\n" + res.stderr
+        if all.contains("harfbuzz") || all.contains("ld:") || all.contains("undefined") || all.contains("cannot find") {
+            println("跳过：本机无 libharfbuzz 或头文件（shaping demo 需 brew install harfbuzz）\n" + all)
+            cleanup_dir(dir)
+            return
+        }
+        panic("shaping demo 失败\nstdout:\n" + res.stdout + "\nstderr:\n" + res.stderr)
+    }
+    let lines = split_lines(res.stdout)
+    let fi_chars = field_i64(&lines, "fi", "chars", res.stdout)
+    let fi_glyphs = field_i64(&lines, "fi", "glyphs", res.stdout)
+    if fi_chars != 2i64 {
+        panic("fi chars 应为 2: " + to_string(fi_chars))
+    }
+    if !(fi_glyphs >= 1i64 && fi_glyphs < fi_chars) {
+        panic("fi 应合字: chars=" + to_string(fi_chars) + " glyphs=" + to_string(fi_glyphs) + "\n" + res.stdout)
+    }
+    assert_field(&lines, "fi", "lig", "true", res.stdout)
+    assert_field(&lines, "fi", "nonneg", "true", res.stdout)
+    assert_field(&lines, "fi", "cluster_ok", "true", res.stdout)
+
+    let off_chars = field_i64(&lines, "office", "chars", res.stdout)
+    let off_glyphs = field_i64(&lines, "office", "glyphs", res.stdout)
+    if off_chars != 6i64 {
+        panic("office chars 应为 6: " + to_string(off_chars))
+    }
+    if !(off_glyphs < off_chars) {
+        panic("office 应合字: chars=" + to_string(off_chars) + " glyphs=" + to_string(off_glyphs) + "\n" + res.stdout)
+    }
+    assert_field(&lines, "office", "lig", "true", res.stdout)
+
+    assert_field(&lines, "hello", "chars", "5", res.stdout)
+    assert_field(&lines, "hello", "glyphs", "5", res.stdout)
+    assert_field(&lines, "hello", "lig", "false", res.stdout)
+    let hello_w = field_i64(&lines, "hello", "width", res.stdout)
+    if !(hello_w > 0i64) {
+        panic("hello 宽度应 > 0: " + to_string(hello_w) + "\n" + res.stdout)
+    }
+    assert_field(&lines, "hello", "nonneg", "true", res.stdout)
+    assert_field(&lines, "missing", "glyphs", "0", res.stdout)
+    cleanup_dir(dir)
+}
+
+/// P11 无障碍语义层：Widget 值树 → extract_accessibility → 扁平 A11yNode 树。
+/// 验证角色推断、显式覆盖、标签提取、状态推断、装饰性跳过、嵌套索引。
+#[test]
+fn accessibility_demo_role_inference_and_tree() {
+    let dir = temp_dir("accessibility")
+    let demo = repo_root() + "/examples/accessibility_demo/main.lx"
+    let res = run_lx(dir, vec_of("run", demo), vec_of(), vec_of())
+    if res.code != 0i32 {
+        panic("accessibility demo 失败\nstdout:\n" + res.stdout + "\nstderr:\n" + res.stderr)
+    }
+    let lines = split_lines(res.stdout)
+
+    // 文本 → ROLE_TEXT(0)
+    assert_field(&lines, "text", "nodes", "1", res.stdout)
+    assert_field(&lines, "text", "role", "0", res.stdout)
+    assert_field(&lines, "text", "label", "Hello", res.stdout)
+
+    // 按钮 → ROLE_BUTTON(1)（显式覆盖）
+    assert_field(&lines, "button", "role", "1", res.stdout)
+    assert_field(&lines, "button", "label", "Save", res.stdout)
+
+    // 复选框 → ROLE_CHECKBOX(2)，checked=true
+    assert_field(&lines, "checkbox", "role", "2", res.stdout)
+    assert_field(&lines, "checkbox", "checked", "true", res.stdout)
+
+    // 开关 → ROLE_SWITCH(4)，on=true
+    assert_field(&lines, "switch", "role", "4", res.stdout)
+    assert_field(&lines, "switch", "checked", "true", res.stdout)
+
+    // 容器 → ROLE_CONTAINER(7)，2 节点，1 直接子节点
+    assert_field(&lines, "container", "nodes", "2", res.stdout)
+    assert_field(&lines, "container", "role", "7", res.stdout)
+    assert_field(&lines, "container", "children", "1", res.stdout)
+
+    // 装饰性 Rule 被跳过：0 节点
+    assert_field(&lines, "rule", "nodes", "0", res.stdout)
+
+    // 嵌套：4 节点，根 2 直接子节点，内层 1 直接子节点
+    assert_field(&lines, "nested", "nodes", "4", res.stdout)
+    assert_field(&lines, "nested", "root_children", "2", res.stdout)
+    assert_field(&lines, "nested", "inner_children", "1", res.stdout)
+
+    // focusable 状态
+    assert_field(&lines, "focusable", "focusable", "true", res.stdout)
+    cleanup_dir(dir)
+}
+
+#[test]
+fn paint_demo_renders_boxes_gradients_controls_clip_opacity_scale_scroll() {
+    let root = repo_root()
+    let dir = temp_dir("paint_demo")
+    let mut args: Vec<str> = Vec::new()
+    args.push("run")
+    args.push(root + "/examples/paint_demo/main.lx")
+    args.push("--")
+    let fixtures = vec_of(
+        "fixture_rgba.png",
+        "fixture_gray.png",
+        "fixture_palette.png",
+        "fixture_rgba16.png",
+        "fixture_trns_palette.png",
+        "fixture_trns_rgb.png",
+        "fixture_adam7.png",
+        "fixture_gray4.png",
+        "fixture_palette2.png",
+        "fixture_gray1_adam7.png",
+    )
+    let mut fi = 0usize
+    while fi < fixtures.len() {
+        args.push(root + "/examples/paint_demo/" + fixtures[fi])
+        fi = fi + 1usize
+    }
+    let res = run_lx(dir, args, vec_of(), vec_of())
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("box=200,40,60,255|20,20,20,255|0,120,255,255|255,255,255,255|200,40,60,255")
+    expected.push("shadow=0,0,0,255|255,255,255,255|0,0,0,255")
+    expected.push("gradient=196,42,64,255|99,80,159,255|4,118,251,255|249,252,255,255|19,130,255,255")
+    expected.push("controls=207,221,251,255|255,255,255,255|201,216,250,255|37,99,235,255|255,255,255,255|37,99,235,255")
+    expected.push("rule=100,100,100,255|37,99,235,255|244,244,245,255|255,255,255,255")
+    expected.push("clip=200,40,60,255|200,40,60,255|255,255,255,255|255,255,255,255")
+    expected.push("opacity=228,148,158,255|128,128,128,255|255,255,255,255")
+    expected.push("scale=100x60|200,40,60,255|255,255,255,255")
+    expected.push("scroll=200,40,60,255|0,120,255,255|255,255,255,255")
+    expected.push("content=155|109,109,118,255|244,244,245,255|244,244,245,255")
+    expected.push("direct=0,120,255,255|255,255,255,255|2")
+    expected.push("progress=37,99,235,255|244,244,245,255")
+    expected.push("spinner=37,99,235,255|244,244,245,255")
+    expected.push("skeleton=244,244,245,255|250,250,251,255")
+    expected.push("slider=37,99,235,255|244,244,245,255|255,255,255,255|37,99,235,255|244,244,245,255|255,255,255,255")
+    expected.push("picker=200,40,60,255|228,228,231,255")
+    expected.push("date=109,109,118,255|214,214,219,255|37,99,235,255")
+    expected.push("range=37,99,235,255|244,244,245,255")
+    expected.push("calendar=37,99,235,255|244,244,245,255|255,255,255,255")
+    expected.push("input=228,228,231,255|255,255,255,255|24,24,27,255|109,109,118,255")
+    expected.push("number=176,176,181,255")
+    expected.push("select=242,242,243,255|140,140,147,255")
+    expected.push("combobox=140,140,147,255")
+    expected.push("time=113,113,122,255|146,146,152,255")
+    expected.push("button=37,99,235,255|244,244,245,255|228,228,231,255")
+    expected.push("toggle=220,230,252,255|255,255,255,255|229,229,232,255")
+    expected.push("badge=200,40,60,255")
+    expected.push("alert=220,38,38,255")
+    expected.push("kbd=244,244,245,255|228,228,231,255")
+    expected.push("empty=255,255,255,255|425")
+    expected.push("menu_item=255,255,255,255|255,255,255,255")
+    expected.push("submenu=121,121,129,255|24,24,27,255")
+    expected.push("menu_label=127,127,135,255")
+    expected.push("menu_separator=228,228,231,255")
+    expected.push("toast=51,51,56,255|51,51,56,255")
+    expected.push("tooltip=38,38,46,255|38,38,46,255")
+    expected.push("sidebar=255,255,255,255|37,99,235,255|24,24,27,255")
+    expected.push("field=182,182,187,255|228,228,231,255|109,109,118,255")
+    expected.push("dialog=24,24,27,255|37,99,235,255|37,99,235,255")
+    expected.push("alert_dialog=24,24,27,255|244,244,245,255|244,244,245,255")
+    expected.push("list=255,255,255,255|242,242,243,255")
+    expected.push("keyed_list=242,242,243,255")
+    expected.push("table=228,228,231,255|242,242,243,255|255,255,255,255")
+    expected.push("table_column=109,109,118,255|255,255,255,255")
+    expected.push("tree=242,242,243,255|176,176,181,255|197,197,198,255")
+    expected.push("pagination=109,109,118,255")
+    expected.push("description_list=255,255,255,255|242,242,243,255")
+    expected.push("popover=228,228,231,255|196,196,204,255")
+    expected.push("sheet=228,228,231,255|196,196,204,255")
+    expected.push("drawer=196,196,204,255|228,228,231,255")
+    expected.push("dropdown_menu=228,228,231,255|255,255,255,255")
+    expected.push("context_menu=228,228,231,255|255,255,255,255")
+    expected.push("menu_bar=228,228,231,255|255,255,255,255")
+    expected.push("menu=228,228,231,255|255,255,255,255")
+    expected.push("hover_card=228,228,231,255|255,255,255,255")
+    expected.push("floating_panel=228,228,231,255|228,228,231,255|24,24,27,255|255,255,255,255")
+    expected.push("resizable=196,196,204,255|255,255,255,255")
+    expected.push("available_width=228,228,231,255|228,228,231,255|255,255,255,255")
+    expected.push("segmented=228,228,231,255|242,242,243,255|255,255,255,255")
+    expected.push("steps=242,242,243,255|255,255,255,255")
+    expected.push("breadcrumb=176,176,181,255|255,255,255,255")
+    expected.push("toggle_group=228,228,231,255|242,242,243,255")
+    expected.push("radio_group=228,228,231,255|255,255,255,255")
+    expected.push("tabs=228,228,231,255|255,255,255,255")
+    expected.push("collapsible=228,228,231,255|255,255,255,255")
+    expected.push("accordion=228,228,231,255|242,242,243,255|255,255,255,255")
+    expected.push("form=228,228,231,255|255,255,255,255")
+    expected.push("border_styles=0,0,0,255|255,255,255,255|0,0,0,255|255,255,255,255|24,24,24,255")
+    expected.push("layout_widgets=228,228,231,255|255,255,255,255|228,228,231,255|196,196,204,255|196,196,204,255")
+    expected.push("png_decode=4,5|10,20,30,255|0,255,0,255|128,64,32,128|255,255,255,255|0,0,0,0|0,0,0,255|64,64,64,255|255,0,0,255|0,255,0,255")
+    expected.push("image_paint=10,20,30,255|40,50,60,255|255,0,0,255|255,255,255,255|10,11,12,255|244,244,245,255")
+    expected.push("image_fit=255,255,255,255|10,20,30,255|255,255,255,255|10,20,30,255|1,2,3,255|255,255,255,255|0,0,0,255|255,255,255,255|128,128,128,255|64,64,64,255")
+    expected.push("png_decode2=18,86,154,255|254,128,1,255|255,0,128,255|0,0,0,0|255,0,0,128|0,0,0,0|0,0,0,0|40,50,60,255|10,20,31,255|0,0,0,255|120,0,40,255|0,120,40,255|30,30,20,255|90,150,80,255|210,210,140,255|true")
+    expected.push("png_decode3=0,0,0,0|85,85,85,255|170,170,170,255|255,255,255,255|255,255,255,255|0,0,0,0|255,0,0,255|0,255,0,128|0,0,0,0|255,255,255,255|0,0,0,0|0,255,0,128|255,255,255,255")
+    expected.push("image_scale=112,112,112,255|64,64,64,255|191,255,191,255|127,255,127,255")
+    expected.push("png_encode=true|200,100,50,255|10,20,30,128|10,20,30,128")
+    expected.push("png_color=0|2|3|128,128,128,255|200,100,50,255")
+    expected.push("png_palette=3|116|10,20,30,128|200,40,60,255")
+    expected.push("png_bitdepth=1|2|4|1|2|10,20,30,128|255,255,0,255")
+    expected.push("png_grayalpha=8|4|100,100,100,128|200,200,200,255")
+    expected.push("image_bicubic=112,112,112,255|194,166,116,255|215,255,215,255|197,170,124,255")
+    expected.push("image_lanczos=112,112,112,255|190,162,108,255|234,255,234,255")
+    expected.push("image_tile=10,20,30,255|10,20,30,255|40,50,60,255|10,20,30,255|255,0,0,255|64,192,128,255|64,192,128,255|255,255,255,255|255,255,255,255")
+    expected.push("image_align=10,20,30,255|255,255,255,255|10,20,30,255|255,0,0,255|70,80,90,255|10,20,30,255")
+    expected.push("image_linear=209,175,124,255|197,170,124,255")
+    expected.push("image_area=87,42,22,255|33,90,96,255|132,138,93,255|155,100,73,255|119,129,101,255|184,191,159,255")
+    expected.push("image_tilemirror=10,20,30,255|100,110,120,255|70,80,90,255|10,20,30,255|0,0,0,255|1,2,3,255")
+    expected.push("png_decode3b=0,0,0,255|255,255,255,255|0,0,0,255|255,255,255,255|255,255,255,255|0,0,0,255|255,255,255,255|0,0,0,255|255,255,255,255")
+    expected.push("png_idat=true|true|5,57,28,255|40,180,192,255")
+    expected.push("png_quantize=3|16|28,28,28,255|220,220,220,255")
+    expected.push("png_16bit=16|2|10,20,30,255|200,100,50,255|4|100,100,100,128")
+    expected.push("glyph_raster=true|1|false|false|0,0,0,255|255,255,255,255|0")
+    expected.push("image_mipmap=84,86,41,255|104,106,103,255|99,77,59,255|111,118,105,255|100,97,77,255")
+    expected.push("image_cache=1|1|10,20,30,255")
+    assert_stdout_lines("paint_demo", res, expected)
+    cleanup_dir(dir)
+}
+
+#[test]
+fn font_demo_bitmap_glyphs_metrics_and_paint_text() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("glyph=14411570347187724|6755502926871576|true|false")
+    expected.push("metrics=48|24|96|3")
+    expected.push("render=0,0,0,255|255,255,255,255|0,0,0,255|0,0,0,255")
+    expected.push("wrap=255,255,255,255|0,0,0,255|255,255,255,255|0,0,0,255")
+    expected.push("clamp=0,0,0,255|255,255,255,255|255,255,255,255")
+    expected.push("fallback=0,0,0,255|255,255,255,255")
+    expected.push("scale=160x120|0,0,0,255|255,255,255,255")
+    demo_stdout_lines("font_demo_bitmap_glyphs_metrics_and_paint_text", "examples/font_demo/main.lx", expected)
+}
+
+#[test]
+fn frame_demo_element_assertions_and_snapshot() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("tree=nodes=10|texts=3|hello=1|world=1|missing=0|has=true")
+    expected.push("kinds=box=2|text=3|rule=1|check=1|image=1")
+    expected.push("flags=focusable=1|closable=1|clickable=1|depth=3")
+    expected.push("keys=1:1|2:1|3:1|10:1|99:0|has3=true")
+    expected.push("layout=nodes=10|root=0,0,160,120|node1=8,8,80,16|oob=none")
+    expected.push("snap=header=LXSNAP 1|size=160 120")
+    expected.push("roundtrip=ok=true|same=true|diff=0|bad=true")
+    expected.push("file=missing=true|wrote=true|match=true|matches=true|read=true")
+    expected.push("mismatch=changed=1|maxd=255|first=5,5")
+    demo_stdout_lines("frame_demo_element_assertions_and_snapshot", "examples/frame_demo/main.lx", expected)
+}
+
+#[test]
+fn textlayout_demo_pixel_wrap_bidi_and_align() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("wrap=2|3|18|3|12|1|30")
+    expected.push("hard=2|2|12|2|12")
+    expected.push("newline=3|6|0|6|2|0")
+    expected.push("bidi=0,1,2|2,1,0|0,2,1,3")
+    expected.push("align=0,0,0,255|0,0,0,255|0,0,0,255")
+    expected.push("bidi_paint=0,0,0,255|0,0,0,255|255,255,255,255|0,0,0,255")
+    expected.push("wrap_paint=0,0,0,255|128,128,128,255|255,255,255,255")
+    demo_stdout_lines("textlayout_demo_pixel_wrap_bidi_and_align", "examples/textlayout_demo/main.lx", expected)
+}
+
+#[test]
+fn stage8_demo_ports_cpui_layout_model_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("stack_corner avatar=0,0,40,40 badge=24,0,16,16")
+    expected.push("aspect=320,180")
+    expected.push("baseline title=0,0,58,24 note=66,7,36,14")
+    expected.push("self_end left=0 right=260,320")
+    expected.push("priority name=192 path=0 sum=200")
+    expected.push("grid_span wide=0,0,196 one=206,93 last=0,30,300")
+    expected.push("offset avatar=0,0,40 badge=30,-6,46")
+    expected.push("shadow_pos inside=true corner=0 opposite=true")
+    expected.push("shadow_neg left=0 up=0 shrink=true")
+    expected.push("shadow_legacy down=0 right=true")
+    expected.push("shadow_collapsed=true")
+    expected.push("shadow_clear alpha=true")
+    expected.push("shadow_clear spread=true")
+    expected.push("occlude corner=true cover=true")
+    expected.push("damaged first=true settled=0 repaint=false alpha=0 spread=0 visible=true")
+    demo_stdout_lines("stage8_demo_ports_cpui_layout_model_assertions", "examples/stage8_demo/main.lx", expected)
+}
+
+#[test]
+fn stage8_layout_ports_cpui_build_time_layout_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("grid_fixed w=100,200,100 h=100,30 y=110 span=310,200")
+    expected.push("grid_fit w=100,200,100 h=20,25")
+    expected.push("avail first=180 passes=2 builds=2,3 col=true,true")
+    expected.push("avail resize=340 row=true,true")
+    expected.push("table rows3=84 rows100=240")
+    demo_stdout_lines("stage8_layout_ports_cpui_build_time_layout_assertions", "examples/stage8_layout/main.lx", expected)
+}
+
+#[test]
+fn stage8_theme_ports_cpui_theme_token_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("accent_derived fg=true ring=true hover=true")
+    expected.push("accent_dark fg=true")
+    expected.push("font_standard 14,12,18,24|24,32,40,28")
+    expected.push("font_mac 13,11,17,22|24,32,40,28")
+    expected.push("font_big 16,14,21,27|28,36,46,32")
+    expected.push("radius soft=6,9,15 square=0 custom=12")
+    expected.push("compact 22,28,36,24,6,14")
+    expected.push("danger light=true dark=true order=true distinct=true")
+    expected.push("text_scale font=21 h=40 size20=27 size12=18 back=14")
+    expected.push("text_scale_compact font=21 h=36")
+    expected.push("text_scale_clamp lo=0.5 hi=3")
+    expected.push("text_scale_replace=true")
+    expected.push("switch_off=true")
+    expected.push("switch_on=true")
+    demo_stdout_lines("stage8_theme_ports_cpui_theme_token_assertions", "examples/stage8_theme/main.lx", expected)
+}
+
+#[test]
+fn stage8_theme_runtime_ports_cpui_theme_runtime_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("appearance_selects sys_dark=true dark=true")
+    expected.push("appearance_selects light=true")
+    expected.push("appearance_selects dark=true")
+    expected.push("appearance_selects system=dark")
+    expected.push("appearance_selects sys_dark=false light=true")
+    expected.push("appearance_single ignores=true")
+    expected.push("appearance_anim start_light=true mid=true end_dark=true animating=false")
+    expected.push("controls_theme 24,32,40,32,24,32,32,32")
+    expected.push("controls_compact 22,28,36,28,22,28,28,28")
+    expected.push("system_scale font=21 h=40 controls=32,40,48,40,32,40,40,40")
+    expected.push("fixed_scale font=14 h=32")
+    expected.push("system_again font=21")
+    expected.push("scoped_theme h=32,28 colors=true,true")
+    expected.push("painter_hover inside=true outside=false")
+    demo_stdout_lines("stage8_theme_runtime_ports_cpui_theme_runtime_assertions", "examples/stage8_theme_runtime/main.lx", expected)
+}
+
+#[test]
+fn stage8_theme_rebuild_ports_cpui_theme_rebuild_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("theme_rebuild appearance first=true same_frame=true passes=1,2 builds=1,2")
+    expected.push("theme_rebuild stable passes=1 builds=4 dark=true")
+    expected.push("theme_rebuild font_size y=16->33 grew=true passes=1,2")
+    expected.push("theme_rebuild anim dirty=true mid=true animating=true")
+    expected.push("theme_rebuild dispatch dark=true passes=2 builds=3")
+    expected.push("theme_rebuild click same_frame=true passes=2 builds=4")
+    expected.push("theme_rebuild fade mid=true end=true frames=8 ok=true")
+    expected.push("theme_rebuild repeat dark=true animating=false")
+    expected.push("theme_rebuild settle dark=true animating=false")
+    demo_stdout_lines("stage8_theme_rebuild_ports_cpui_theme_rebuild_assertions", "examples/stage8_theme_rebuild/main.lx", expected)
+}
+
+#[test]
+fn stage8_ellipsis_edge_ports_cpui_wrap_edge_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("ellipsis_edge rtl dir=true,false")
+    expected.push("ellipsis_edge squeeze width=true,true,true offsets=true wrap=1")
+    expected.push("ellipsis_edge rtl_clamp lines=1 trunc=true width=true ell_left=true text_right=true outside_white=true")
+    expected.push("ellipsis_edge align start=true end=true ltr_start=true ltr_end=true")
+    demo_stdout_lines("stage8_ellipsis_edge_ports_cpui_wrap_edge_assertions", "examples/stage8_ellipsis_edge/main.lx", expected)
+}
+
+#[test]
+fn stage8_rich_text_style_ports_cpui_run_kind_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("dsl code=true italic=true strike=true")
+    expected.push("italic diff=true")
+    expected.push("strike dark=true")
+    expected.push("kind code=244,244,245,255 link=37,99,235,255 tag=233,233,235,255")
+    expected.push("a11y links=2 plan=true alice=true")
+    demo_stdout_lines("stage8_rich_text_style_ports_cpui_run_kind_assertions", "examples/stage8_rich_text_style/main.lx", expected)
+}
+
+#[test]
+fn stage8_png_perf_encodes_large_bitmap_with_roundtrip() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("big roundtrip=true size=1871")
+    expected.push("quantized ok=true size=1478")
+    expected.push("bit16 roundtrip=true size=4946")
+    demo_stdout_lines("stage8_png_perf_encodes_large_bitmap_with_roundtrip", "examples/stage8_png_perf/main.lx", expected)
+}
+
+#[test]
+fn stage8_icons_ports_cpui_icon_geometry_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("icons_count=326 bad_ink=0 bad_outside=0")
+    expected.push("icons_color red=true")
+    expected.push("icon_size ok=true red=true")
+    expected.push("icon_hover=true")
+    expected.push("button_icon square=true names=true tooltip=true clicks=1")
+    expected.push("line_whole x1=true x125=true")
+    demo_stdout_lines("stage8_icons_ports_cpui_icon_geometry_assertions", "examples/stage8_icons/main.lx", expected)
+}
+
+#[test]
+fn stage8_password_ports_cpui_password_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("password_hidden role=30 masked=true show_button=true")
+    expected.push("password_show plain=true hide_button=true")
+    expected.push("password_hide masked=true show_button=true")
+    expected.push("password_secret unchanged=true")
+    expected.push("textarea_rows line=32 area=96 ok=true role=31 multiline=true")
+    demo_stdout_lines("stage8_password_ports_cpui_password_assertions", "examples/stage8_password/main.lx", expected)
+}
+
+#[test]
+fn stage8_states_ports_cpui_state_style_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("state_hover base=16777215")
+    expected.push("state_hover hover=1056816")
+    expected.push("state_child_hover card=1056816")
+    expected.push("state_press active=4214880")
+    expected.push("state_release hover=1056816")
+    expected.push("state_leave base=16777215")
+    expected.push("state_focus_within edge=16711680")
+    expected.push("state_motion midway=true in_flight=true settled=1056816")
+    expected.push("state_scroll_off hover_mid=true hover_end=1056816 focus_mid=true focus_end=16711680")
+    expected.push("state_feedback_off immediate=1056816 repaint=false")
+    expected.push("state_feedback_on repaint=true")
+    demo_stdout_lines("stage8_states_ports_cpui_state_style_assertions", "examples/stage8_states/main.lx", expected)
+}
+
+#[test]
+fn stage8_zoom_ports_cpui_zoom_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("zoom_clamp low=0.5 high=3 nan=1")
+    expected.push("zoom_window width=200 height=150")
+    expected.push("zoom_click clicks=1 px=20 py=20")
+    expected.push("zoom_a11y nodes=2 scale_ok=true")
+    expected.push("zoom_render painted=true bg=true")
+    demo_stdout_lines("stage8_zoom_ports_cpui_zoom_assertions", "examples/stage8_zoom/main.lx", expected)
+}
+
+#[test]
+fn stage8_a11y_ports_cpui_access_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("a11y_static heading=设置 text=说明文字 input=original button=提交表单")
+    expected.push("a11y_numeric slider=4 min=0 max=10")
+    expected.push("a11y_alt image=公司标志")
+    expected.push("a11y_actions click=1 value=张三 change=1 slider=5 values=1 focus=true")
+    expected.push("a11y_action_ok click=true set=true step=true focus=true")
+    expected.push("a11y_modal dialog=1 buttons=1 inputs=0 bg_click=1 bg_chars=0 bg_action=false")
+    expected.push("a11y_modal_close escaped=true restored=true modal_off=true value=original")
+    demo_stdout_lines("stage8_a11y_ports_cpui_access_assertions", "examples/stage8_a11y/main.lx", expected)
+}
+
+#[test]
+fn stage8_keys_ports_cpui_keys_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("keys_unfocused backspace=true enter=true text=张三")
+    expected.push("keys_input backspace=false text=张 left=false escape=true")
+    expected.push("keys_button clicks=1 enter=false space=false after=3 backspace=true")
+    expected.push("keys_move first=false second=true text=张")
+    expected.push("keys_modal escape=false closed=true after=true")
+    expected.push("replay_key actions=1 raw=true received=true app=false")
+    expected.push("replay_paste actions=1 raw=true received=true text=abc")
+    demo_stdout_lines("stage8_keys_ports_cpui_keys_assertions", "examples/stage8_keys/main.lx", expected)
+}
+
+#[test]
+fn stage8_sorting_ports_cpui_sorting_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("sorting_cycle asc=0:asc names=a.txt,b.txt,c.txt desc=0:desc names=c.txt,b.txt,a.txt off=none names=c.txt,b.txt,a.txt changes=3")
+    expected.push("sorting_other sort=1:asc names=c.txt,a.txt,b.txt")
+    expected.push("sorting_headers headers=Name,Size name=none size=asc size2=desc")
+    expected.push("sorting_keys enter=0:asc space=0:desc")
+    expected.push("sorting_plain headers=0 labels=")
+    demo_stdout_lines("stage8_sorting_ports_cpui_sorting_assertions", "examples/stage8_sorting/main.lx", expected)
+}
+
+#[test]
+fn stage8_selection_ports_cpui_selection_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("selection_drag copied=hello world 你好 consumed=true empty=true empty_consumed=false")
+    expected.push("selection_clicks word=hello all=hello world 你好 span=0:5 all_span=0:18")
+    expected.push("selection_plain copied=true consumed=false")
+    expected.push("selection_input word=alpha consumed=true")
+    expected.push("selection_wrap copied=AA")
+    expected.push("selection_escape collapsed=true")
+    demo_stdout_lines("stage8_selection_ports_cpui_selection_assertions", "examples/stage8_selection/main.lx", expected)
+}
+
+#[test]
+fn stage8_selection_remaining_ports_cpui_editing_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("edit_select_all text=x")
+    expected.push("edit_shift_word selected=world text=hello x")
+    expected.push("edit_shift_char text=ab")
+    expected.push("edit_clipboard copied=几个字 consumed=true unchanged=true cut=几个字 cut_consumed=true after=剪切这 nosel=true paste=剪切这第一行 第二行")
+    expected.push("edit_multiline text=true len=9")
+    expected.push("edit_password copy=true cut=true after=密abc hidden=true dbl=true")
+    expected.push("edit_shift_click copied=hello world")
+    expected.push("edit_rich highlight=true copied=Hello world a11y=Hello world")
+    expected.push("edit_autoscroll before=0 y=12 x=13")
+    expected.push("edit_a11y text=beta span=6:10")
+    expected.push("edit_bridge wrote=true read=true cleared=true")
+    demo_stdout_lines("stage8_selection_remaining_ports_cpui_editing_assertions", "examples/stage8_selection_remaining/main.lx", expected)
+}
+
+#[test]
+fn stage8_text_input_remaining_ports_cpui_editing_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("input_paste_empty pasted=true changed=false text=keep")
+    expected.push("input_paste_text pasted=true changed=true text=粘贴")
+    expected.push("input_readonly read_only=true pasted=false changed=false text=只读的内容 copy=只读的内容 cut=0 submit=true")
+    expected.push("input_max_length typed=中文ab full=中文ab rejected=true replaced=中文xy overlong=已经超过四个字 backspace=已经超过四个 paste=中文ab")
+    expected.push("input_enter multiline_ro_sub=false multiline_max_sub=false multiline_max_text=ab single_ro_sub=true")
+    expected.push("input_vertical up1=10 up2=8 down1=10 down2=19 shift=10:8 horiz=1 edit=2")
+    expected.push("input_scroll home=0 end=136 back=0 paint=true")
+    expected.push("input_autoscroll dt0=0 y1=12 y2=37")
+    expected.push("input_a11y set=true text=a b c ch1=1 same=true ch2=1 multi=true ro_set=false ro_text=只读")
+    expected.push("input_span_sel parent=Hello world tag link=world:0:5 tag=tag:0:3")
+    demo_stdout_lines("stage8_text_input_remaining_ports_cpui_editing_assertions", "examples/stage8_text_input_remaining/main.lx", expected)
+}
+
+#[test]
+fn stage8_text_input_more_ports_ime_undo_wrap_scroll_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("ime_preedit=true commit=true")
+    expected.push("ime_blocks_undo=true undo_after_cancel=true")
+    expected.push("ime_blocks_editing=true edit_after_cancel=true")
+    expected.push("ime_click_clears=true")
+    expected.push("undo_redo=true")
+    expected.push("wrap_visual=true home=21 end=42 up=4 down=46")
+    expected.push("max_rows=true h1=28.8 h2=45.6 h3=62.4 h4=62.4")
+    expected.push("textarea_scroll=true wheel=40 top=0 bottom=284")
+    expected.push("cmd_backspace=true")
+    demo_stdout_lines("stage8_text_input_more_ports_ime_undo_wrap_scroll_assertions", "examples/stage8_text_input_more/main.lx", expected)
+}
+
+#[test]
+fn stage8_text_metrics_ports_cpui_text_metrics_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("metrics ab=true single=true lh=true h2=true def=true")
+    expected.push("wrap plain=1:false spaced=2:false clamped=1:true keep=0:2 width=true")
+    expected.push("heights plain=true wrap=true clamp=true default=true rich=true")
+    expected.push("clamp_select copied=AA span=0:2")
+    expected.push("ellipsis clamped=true plain=255,255,255,255")
+    demo_stdout_lines("stage8_text_metrics_ports_cpui_text_metrics_assertions", "examples/stage8_text_metrics/main.lx", expected)
+}
+
+#[test]
+fn stage8_rich_text_ports_cpui_rich_text_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("dsl n=2 text=AA AA bold=true underline=true bg=true")
+    expected.push("wrap plain=true rich=true same=true")
+    expected.push("paint bg=255,255,0,255 underline=0,0,0,255 plain=255,255,255,255")
+    expected.push("bold=true")
+    demo_stdout_lines("stage8_rich_text_ports_cpui_rich_text_assertions", "examples/stage8_rich_text/main.lx", expected)
+}
+
+#[test]
+fn svg_demo_rasterizes_safe_subset() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("svg_rect=ok")
+    expected.push("svg_circle=ok")
+    expected.push("svg_path=ok")
+    expected.push("svg_dims=8x8")
+    expected.push("svg_gradient=ok")
+    expected.push("svg_filter=ok")
+    expected.push("svg_use=ok")
+    expected.push("svg_text=ok")
+    expected.push("svg_clip=ok")
+    expected.push("svg_mask=ok")
+    expected.push("svg_filter_adv=ok")
+    demo_stdout_lines("svg_demo_rasterizes_safe_subset", "examples/svg_demo/main.lx", expected)
+}
+
+#[test]
+fn webp_demo_decodes_vp8l_fixture() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("true")
+    expected.push("2")
+    expected.push("2")
+    expected.push("255")
+    expected.push("0")
+    expected.push("0")
+    expected.push("255")
+    expected.push("0")
+    expected.push("255")
+    expected.push("255")
+    expected.push("255")
+    expected.push("550")
+    expected.push("368")
+    expected.push("2")
+    expected.push("anim_frames=2")
+    expected.push("anim_frame1_riff=38")
+    expected.push("2")
+    expected.push("2")
+    expected.push("255")
+    expected.push("0")
+    expected.push("0")
+    expected.push("255")
+    expected.push("anim_first=ok")
+    demo_stdout_lines("webp_demo_decodes_vp8l_fixture", "examples/webp_demo/main.lx", expected)
+}
+
+#[test]
+fn pdf_demo_rasterizes_vector_page() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("pdf_fill=ok")
+    expected.push("pdf_stroke=ok")
+    expected.push("pdf_image=ok")
+    expected.push("pdf_clip=ok")
+    expected.push("pdf_form=ok")
+    expected.push("pdf_shading=ok")
+    expected.push("pdf_type3=ok")
+    expected.push("pdf_softmask=ok")
+    expected.push("pdf_truetype=ok")
+    expected.push("pdf_softmask_alpha=ok")
+    expected.push("pdf_truetype_composite=ok")
+    expected.push("pdf_type0_cid=ok")
+    expected.push("pdf_softmask_nested=ok")
+    expected.push("pdf_softmask_bc=ok")
+    expected.push("pdf_softmask_tr=ok")
+    expected.push("pdf_type0_cid_map=ok")
+    expected.push("pdf_softmask_tr_n2=ok")
+    expected.push("pdf_cff=ok")
+    expected.push("pdf_cff_otto=ok")
+    expected.push("pdf_cidfonttype0_cff=ok")
+    expected.push("pdf_cff_curves=ok")
+    expected.push("pdf_softmask_tr_n05=ok")
+    expected.push("pdf_softmask_image=ok")
+    expected.push("pdf_cff_hintmask=ok")
+    expected.push("pdf_cff_fixed=ok")
+    demo_stdout_lines("pdf_demo_rasterizes_vector_page", "examples/pdf_demo/main.lx", expected)
+}
+
+#[test]
+fn office_demo_rasterizes_ooxml_layouts() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("office_docx=ok")
+    expected.push("office_pptx=ok")
+    expected.push("office_xlsx=ok")
+    expected.push("office_embed=ok")
+    expected.push("office_odt=ok")
+    expected.push("office_ods=ok")
+    expected.push("office_odp=ok")
+    expected.push("office_docx_pages=ok")
+    expected.push("office_pptx_pages=ok")
+    expected.push("office_xlsx_pages=ok")
+    expected.push("office_odt_pages=ok")
+    expected.push("office_ods_pages=ok")
+    expected.push("office_odp_pages=ok")
+    expected.push("office_glyph_cache=ok")
+    demo_stdout_lines("office_demo_rasterizes_ooxml_layouts", "examples/office_demo/main.lx", expected)
+}
+
+#[test]
+fn stage8_rich_text_more_ports_weight_padding_and_states() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("bold_ink=true rows_differ=true")
+    expected.push("weight_cache=true weight_ink=true")
+    expected.push("code_pad=true tag_pad=true")
+    expected.push("link_states=true tag_states=true")
+    demo_stdout_lines("stage8_rich_text_more_ports_weight_padding_and_states", "examples/stage8_rich_text_more/main.lx", expected)
+}
+
+#[test]
+fn stage8_rich_text_span_ports_per_span_link_interaction() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("span_hover_iso=true diff=true")
+    expected.push("span_focus_iso=true diff=true")
+    expected.push("hover_hit=true hover_state=true")
+    expected.push("click_span=true focus=true")
+    expected.push("middle_span=true")
+    expected.push("keyboard_span=true")
+    expected.push("a11y_span=true")
+    demo_stdout_lines("stage8_rich_text_span_ports_per_span_link_interaction", "examples/stage8_rich_text_span/main.lx", expected)
+}
+
+#[test]
+fn stage8_rich_text_gaps_ports_italic_cursor_fade_and_disabled_links() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("italic_face rows=true render=true cache=true")
+    expected.push("cursor link=true text=true off=true disabled=true")
+    expected.push("hover_fade mid=true end=true repaint=true diff=true")
+    expected.push("disabled_links tab=true click=true enter=true a11y=true")
+    expected.push("non_ascii_italic face=true italic=true bold=true")
+    expected.push("disabled_controls hover=true click=true wheel=true input=true tab=true a11y=true dim=true")
+    expected.push("disabled_parent click=true tab=true a11y=true dim=true")
+    demo_stdout_lines("stage8_rich_text_gaps_ports_italic_cursor_fade_and_disabled_links", "examples/stage8_rich_text_gaps/main.lx", expected)
+}
+
+#[test]
+fn stage8_ellipsis_more_ports_ink_kerning_and_rtl_mirror() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("ink_squeeze neg=true tight=true")
+    expected.push("narrow_ell trunc=true fit=true drawn=true")
+    expected.push("kern av=true narrower=true")
+    expected.push("rtl_mirror map=true flip=true dir=true drawn=true")
+    expected.push("offsets squeeze=true rtl_order=true")
+    expected.push("ellipsis_dots wide=true narrow=true tiny=true")
+    expected.push("punct_ink right=true left=true mid=true squeezed=true")
+    demo_stdout_lines("stage8_ellipsis_more_ports_ink_kerning_and_rtl_mirror", "examples/stage8_ellipsis_more/main.lx", expected)
+}
+
+#[test]
+fn stage8_rounded_clip_ports_cpui_rounded_clip_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("rounded_clip_center=ok")
+    expected.push("rounded_clip_corner=ok")
+    demo_stdout_lines("stage8_rounded_clip_ports_cpui_rounded_clip_assertions", "examples/stage8_rounded_clip/main.lx", expected)
+}
+
+#[test]
+fn stage8_form_ports_cpui_form_required_and_error_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("form_required=ok")
+    expected.push("form_error=ok")
+    demo_stdout_lines("stage8_form_ports_cpui_form_required_and_error_assertions", "examples/stage8_form/main.lx", expected)
+}
+
+#[test]
+fn stage8_font_inheritance_ports_cpui_font_inheritance_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("font_inheritance=ok")
+    demo_stdout_lines("stage8_font_inheritance_ports_cpui_font_inheritance_assertions", "examples/stage8_font_inheritance/main.lx", expected)
+}
+
+#[test]
+fn stage8_pointer_dnd_ports_cpui_pointer_dnd_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("pointer_dnd=ok")
+    demo_stdout_lines("stage8_pointer_dnd_ports_cpui_pointer_dnd_assertions", "examples/stage8_pointer_dnd/main.lx", expected)
+}
+
+#[test]
+fn stage8_transform_ports_cpui_transform_paint_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("transform=ok")
+    demo_stdout_lines("stage8_transform_ports_cpui_transform_paint_assertions", "examples/stage8_transform/main.lx", expected)
+}
+
+#[test]
+fn stage8_scroll_smooth_ports_cpui_scroll_smooth_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("scroll_smooth=ok")
+    demo_stdout_lines("stage8_scroll_smooth_ports_cpui_scroll_smooth_assertions", "examples/stage8_scroll_smooth/main.lx", expected)
+}
+
+#[test]
+fn stage8_submenu_ports_cpui_submenu_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("submenu=ok")
+    demo_stdout_lines("stage8_submenu_ports_cpui_submenu_assertions", "examples/stage8_submenu/main.lx", expected)
+}
+
+#[test]
+fn stage8_popups_ports_cpui_popups_core_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("popups=ok")
+    demo_stdout_lines("stage8_popups_ports_cpui_popups_core_assertions", "examples/stage8_popups/main.lx", expected)
+}
+
+#[test]
+fn stage8_combobox_ports_cpui_combobox_core_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("combobox=ok")
+    demo_stdout_lines("stage8_combobox_ports_cpui_combobox_core_assertions", "examples/stage8_combobox/main.lx", expected)
+}
+
+#[test]
+fn stage8_calendar_ports_cpui_calendar_core_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("calendar=ok")
+    demo_stdout_lines("stage8_calendar_ports_cpui_calendar_core_assertions", "examples/stage8_calendar/main.lx", expected)
+}
+
+#[test]
+fn stage8_tree_ports_cpui_tree_core_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("tree=ok")
+    demo_stdout_lines("stage8_tree_ports_cpui_tree_core_assertions", "examples/stage8_tree/main.lx", expected)
+}
+
+#[test]
+fn stage8_ime_ports_cpui_ime_core_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("ime=ok")
+    demo_stdout_lines("stage8_ime_ports_cpui_ime_core_assertions", "examples/stage8_ime/main.lx", expected)
+}
+
+#[test]
+fn stage8_control_route_wires_states_into_dispatch_and_paint() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("control_route=ok")
+    demo_stdout_lines("stage8_control_route_wires_states_into_dispatch_and_paint", "examples/stage8_control_route/main.lx", expected)
+}
+
+#[test]
+fn stage8_menu_bar_ports_cpui_menu_bar_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("menu_bar=ok")
+    demo_stdout_lines("stage8_menu_bar_ports_cpui_menu_bar_assertions", "examples/stage8_menu_bar/main.lx", expected)
+}
+
+#[test]
+fn stage8_tree_virtual_ports_cpui_tree_virtualization_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("tree_virtual=ok")
+    demo_stdout_lines("stage8_tree_virtual_ports_cpui_tree_virtualization_assertions", "examples/stage8_tree_virtual/main.lx", expected)
+}
+
+#[test]
+fn stage8_font_metrics_ports_platform_metric_hooks_and_fallbacks() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("font_metrics=ok")
+    demo_stdout_lines("stage8_font_metrics_ports_platform_metric_hooks_and_fallbacks", "examples/stage8_font_metrics/main.lx", expected)
+}
+
+#[test]
+fn stage8_pagination_ports_cpui_pagination_core_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("pagination=ok")
+    demo_stdout_lines("stage8_pagination_ports_cpui_pagination_core_assertions", "examples/stage8_pagination/main.lx", expected)
+}
+
+#[test]
+fn stage8_accordion_ports_cpui_accordion_core_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("accordion=ok")
+    demo_stdout_lines("stage8_accordion_ports_cpui_accordion_core_assertions", "examples/stage8_accordion/main.lx", expected)
+}
+
+#[test]
+fn stage8_choice_group_ports_cpui_radio_and_toggle_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("choice_group=ok")
+    demo_stdout_lines("stage8_choice_group_ports_cpui_radio_and_toggle_assertions", "examples/stage8_choice_group/main.lx", expected)
+}
+
+#[test]
+fn stage8_resizable_ports_cpui_resizable_core_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("resizable=ok")
+    demo_stdout_lines("stage8_resizable_ports_cpui_resizable_core_assertions", "examples/stage8_resizable/main.lx", expected)
+}
+
+#[test]
+fn stage8_steps_ports_cpui_steps_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("steps=ok")
+    demo_stdout_lines("stage8_steps_ports_cpui_steps_assertions", "examples/stage8_steps/main.lx", expected)
+}
+
+#[test]
+fn stage8_breadcrumb_ports_cpui_breadcrumb_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("breadcrumb=ok")
+    demo_stdout_lines("stage8_breadcrumb_ports_cpui_breadcrumb_assertions", "examples/stage8_breadcrumb/main.lx", expected)
+}
+
+#[test]
+fn stage8_skeleton_ports_cpui_skeleton_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("skeleton=ok")
+    demo_stdout_lines("stage8_skeleton_ports_cpui_skeleton_assertions", "examples/stage8_skeleton/main.lx", expected)
+}
+
+#[test]
+fn stage8_drawer_ports_cpui_drawer_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("drawer=ok")
+    demo_stdout_lines("stage8_drawer_ports_cpui_drawer_assertions", "examples/stage8_drawer/main.lx", expected)
+}
+
+#[test]
+fn stage8_file_dialog_ports_cpui_file_dialog_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("file_dialog=ok")
+    demo_stdout_lines("stage8_file_dialog_ports_cpui_file_dialog_assertions", "examples/stage8_file_dialog/main.lx", expected)
+}
+
+#[test]
+fn stage8_floating_panel_ports_cpui_floating_panel_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("floating_panel=ok")
+    demo_stdout_lines("stage8_floating_panel_ports_cpui_floating_panel_assertions", "examples/stage8_floating_panel/main.lx", expected)
+}
+
+#[test]
+fn stage8_avatar_ports_cpui_avatar_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("avatar=ok")
+    demo_stdout_lines("stage8_avatar_ports_cpui_avatar_assertions", "examples/stage8_avatar/main.lx", expected)
+}
+
+#[test]
+fn stage8_description_list_ports_cpui_description_list_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("description_list=ok")
+    demo_stdout_lines("stage8_description_list_ports_cpui_description_list_assertions", "examples/stage8_description_list/main.lx", expected)
+}
+
+#[test]
+fn stage8_sheet_ports_cpui_sheet_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("sheet=ok")
+    demo_stdout_lines("stage8_sheet_ports_cpui_sheet_assertions", "examples/stage8_sheet/main.lx", expected)
+}
+
+#[test]
+fn stage8_dropdown_menu_ports_cpui_dropdown_menu_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("dropdown_menu=ok")
+    demo_stdout_lines("stage8_dropdown_menu_ports_cpui_dropdown_menu_assertions", "examples/stage8_dropdown_menu/main.lx", expected)
+}
+
+#[test]
+fn stage8_select_ports_cpui_select_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("select=ok")
+    demo_stdout_lines("stage8_select_ports_cpui_select_assertions", "examples/stage8_select/main.lx", expected)
+}
+
+#[test]
+fn stage8_stick_to_end_ports_cpui_stick_to_end_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("stick_to_end=ok")
+    demo_stdout_lines("stage8_stick_to_end_ports_cpui_stick_to_end_assertions", "examples/stage8_stick_to_end/main.lx", expected)
+}
+
+#[test]
+fn stage8_modal_focus_ports_cpui_modal_focus_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("modal_focus=ok")
+    demo_stdout_lines("stage8_modal_focus_ports_cpui_modal_focus_assertions", "examples/stage8_modal_focus/main.lx", expected)
+}
+
+#[test]
+fn stage8_number_input_ports_cpui_number_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("number_input=ok")
+    demo_stdout_lines("stage8_number_input_ports_cpui_number_assertions", "examples/stage8_number_input/main.lx", expected)
+}
+
+#[test]
+fn stage8_color_picker_ports_cpui_color_picker_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("color_picker=ok")
+    demo_stdout_lines("stage8_color_picker_ports_cpui_color_picker_assertions", "examples/stage8_color_picker/main.lx", expected)
+}
+
+#[test]
+fn stage8_table_selection_ports_cpui_table_selection_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("table_selection=ok")
+    demo_stdout_lines("stage8_table_selection_ports_cpui_table_selection_assertions", "examples/stage8_table_selection/main.lx", expected)
+}
+
+#[test]
+fn stage8_focus_return_ports_cpui_focus_return_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("focus_return=ok")
+    demo_stdout_lines("stage8_focus_return_ports_cpui_focus_return_assertions", "examples/stage8_focus_return/main.lx", expected)
+}
+
+#[test]
+fn stage8_scrollbars_ports_cpui_scrollbars_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("scrollbars=ok")
+    demo_stdout_lines("stage8_scrollbars_ports_cpui_scrollbars_assertions", "examples/stage8_scrollbars/main.lx", expected)
+}
+
+#[test]
+fn scrollbar_interaction_demo_covers_builtin_dispatch_interactions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("scrollbar_interaction=ok")
+    demo_stdout_lines("scrollbar_interaction_demo_covers_builtin_dispatch_interactions", "examples/scrollbar_interaction/main.lx", expected)
+}
+
+#[test]
+fn stage8_caret_ports_cpui_caret_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("caret=ok")
+    demo_stdout_lines("stage8_caret_ports_cpui_caret_assertions", "examples/stage8_caret/main.lx", expected)
+}
+
+#[test]
+fn stage8_local_state_ports_cpui_local_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("local_state=ok")
+    demo_stdout_lines("stage8_local_state_ports_cpui_local_assertions", "examples/stage8_local_state/main.lx", expected)
+}
+
+#[test]
+fn stage8_requests_ports_cpui_requests_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("requests=ok")
+    demo_stdout_lines("stage8_requests_ports_cpui_requests_assertions", "examples/stage8_requests/main.lx", expected)
+}
+
+#[test]
+fn stage8_nesting_ports_cpui_nesting_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("nesting=ok")
+    demo_stdout_lines("stage8_nesting_ports_cpui_nesting_assertions", "examples/stage8_nesting/main.lx", expected)
+}
+
+#[test]
+fn stage8_values_ports_cpui_values_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("values=ok")
+    demo_stdout_lines("stage8_values_ports_cpui_values_assertions", "examples/stage8_values/main.lx", expected)
+}
+
+#[test]
+fn stage8_design_ports_cpui_design_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("design=ok")
+    demo_stdout_lines("stage8_design_ports_cpui_design_assertions", "examples/stage8_design/main.lx", expected)
+}
+
+#[test]
+fn stage8_locale_ports_cpui_locale_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("locale=ok")
+    demo_stdout_lines("stage8_locale_ports_cpui_locale_assertions", "examples/stage8_locale/main.lx", expected)
+}
+
+#[test]
+fn stage8_variants_ports_cpui_variants_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("variants=ok")
+    demo_stdout_lines("stage8_variants_ports_cpui_variants_assertions", "examples/stage8_variants/main.lx", expected)
+}
+
+#[test]
+fn stage8_actions_ports_cpui_actions_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("actions=ok")
+    demo_stdout_lines("stage8_actions_ports_cpui_actions_assertions", "examples/stage8_actions/main.lx", expected)
+}
+
+#[test]
+fn stage8_custom_widgets_ports_cpui_custom_widgets_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("custom_widgets=ok")
+    demo_stdout_lines("stage8_custom_widgets_ports_cpui_custom_widgets_assertions", "examples/stage8_custom_widgets/main.lx", expected)
+}
+
+#[test]
+fn stage8_controls_ports_cpui_controls_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("controls=ok")
+    demo_stdout_lines("stage8_controls_ports_cpui_controls_assertions", "examples/stage8_controls/main.lx", expected)
+}
+
+#[test]
+fn stage8_widgets_ports_cpui_widgets_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("widgets=ok")
+    demo_stdout_lines("stage8_widgets_ports_cpui_widgets_assertions", "examples/stage8_widgets/main.lx", expected)
+}
+
+#[test]
+fn stage8_frame_flow_ports_cpui_frame_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("frame_flow=ok")
+    demo_stdout_lines("stage8_frame_flow_ports_cpui_frame_assertions", "examples/stage8_frame_flow/main.lx", expected)
+}
+
+#[test]
+fn stage8_window_flow_ports_cpui_windows_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("window_flow=ok")
+    demo_stdout_lines("stage8_window_flow_ports_cpui_windows_assertions", "examples/stage8_window_flow/main.lx", expected)
+}
+
+#[test]
+fn stage8_interaction_ports_cpui_interaction_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("interaction=ok")
+    demo_stdout_lines("stage8_interaction_ports_cpui_interaction_assertions", "examples/stage8_interaction/main.lx", expected)
+}
+
+#[test]
+fn stage8_api_ports_cpui_api_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("api=ok")
+    demo_stdout_lines("stage8_api_ports_cpui_api_assertions", "examples/stage8_api/main.lx", expected)
+}
+
+#[test]
+fn stage8_partial_parallel_ports_cpui_partial_and_parallel_assertions() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("partial_parallel=ok")
+    demo_stdout_lines("stage8_partial_parallel_ports_cpui_partial_and_parallel_assertions", "examples/stage8_partial_parallel/main.lx", expected)
+}
+
+#[test]
+fn quit_demo_covers_default_intercept_and_on_quit() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("shortcut=true,true,true,false,false,false,false")
+    expected.push("default=true,requests=1,allowed=true,on_quit=1")
+    expected.push("deny=false,pending=false,cancels=1")
+    expected.push("allow=true,allowed_state=true,on_quit=2")
+    expected.push("intercept=false,pending=true,confirmed=true,pending_after=false,on_quit=3")
+    expected.push("cancel=false,allowed=false,cancels=1")
+    expected.push("quit_demo=ok")
+    demo_stdout_lines("quit_demo_covers_default_intercept_and_on_quit", "examples/quit_demo/main.lx", expected)
+}
+
+#[test]
+fn stage8_render_baseline_converts_pixels_and_diffs_bitmaps() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("render_baseline=ok")
+    demo_stdout_lines("stage8_render_baseline_converts_pixels_and_diffs_bitmaps", "examples/stage8_render_baseline/main.lx", expected)
+}
+
+#[test]
+fn stage8_window_e2e_cached_frames_draw_and_skip() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("window_e2e=ok")
+    demo_stdout_lines("stage8_window_e2e_cached_frames_draw_and_skip", "examples/stage8_window_e2e/main.lx", expected)
+}
+
+#[test]
+fn stage8_window_chrome_layout_and_applier() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("window_chrome=ok")
+    demo_stdout_lines("stage8_window_chrome_layout_and_applier", "examples/stage8_window_chrome/main.lx", expected)
+}
+
+#[test]
+fn hud_demo_covers_fps_embed_and_overlay() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("hud_demo=ok")
+    demo_stdout_lines("hud_demo_covers_fps_embed_and_overlay", "examples/hud_demo/main.lx", expected)
+}
+
+#[test]
+fn transition_demo_covers_dsl_implicit_animation() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("transition_demo=ok")
+    demo_stdout_lines("transition_demo_covers_dsl_implicit_animation", "examples/transition_demo/main.lx", expected)
+}
+
+#[test]
+fn segmented_slider_demo_covers_slide_animation_and_hit_geometry() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("segmented_slider_demo=ok")
+    demo_stdout_lines("segmented_slider_demo_covers_slide_animation_and_hit_geometry", "examples/segmented_slider_demo/main.lx", expected)
+}
+
+#[test]
+fn icon_text_demo_covers_dsl_and_optical_alignment() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("icon_text_demo=ok")
+    demo_stdout_lines("icon_text_demo_covers_dsl_and_optical_alignment", "examples/icon_text_demo/main.lx", expected)
+}
+
+#[test]
+fn async_job_demo_covers_nonblocking_standard() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("async_job_demo=ok")
+    demo_stdout_lines("async_job_demo_covers_nonblocking_standard", "examples/async_job_demo/main.lx", expected)
+}
+
+#[test]
+fn task_demo_covers_ui_callback_standard() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("task_demo=ok")
+    demo_stdout_lines("task_demo_covers_ui_callback_standard", "examples/task_demo/main.lx", expected)
+}
+
+#[test]
+fn form_control_demo_covers_configurable_input_and_select() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("form_control_demo=ok")
+    demo_stdout_lines("form_control_demo_covers_configurable_input_and_select", "examples/form_control_demo/main.lx", expected)
+}
+
+#[test]
+fn button_states_demo_covers_naive_ui_variants_and_states() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("button_states_demo=ok")
+    demo_stdout_lines("button_states_demo_covers_naive_ui_variants_and_states", "examples/button_states_demo/main.lx", expected)
+}
+
+#[test]
+fn gallery_demo_lists_all_controls_and_renders_previews() {
+    let dir = temp_dir("gallery_demo")
+    let demo = repo_root() + "/examples/gallery_demo/main.lx"
+
+    let res = run_lx(dir, vec_of("run", demo, "--", "--verify"), vec_of(), vec_of())
+    if res.code != 0i32 {
+        panic("gallery_demo verify 失败\nstdout:\n" + res.stdout + "\nstderr:\n" + res.stderr)
+    }
+    if res.stdout.trim_end() != "gallery_demo=ok|count=96|categories=7|rendered=96" {
+        panic("gallery_demo --verify stdout 不符合预期\nstdout:\n" + res.stdout + "\nstderr:\n" + res.stderr)
+    }
+
+    let shot = dir + "/gallery.png"
+    let res2 = run_lx(dir, vec_of("run", demo, "--", "--shot", shot, "dialog"), vec_of(), vec_of())
+    if res2.code != 0i32 {
+        panic("gallery_demo --shot 失败\nstdout:\n" + res2.stdout + "\nstderr:\n" + res2.stderr)
+    }
+    let want = "gallery_demo=ok|shot=" + shot + "|selected=dialog"
+    if res2.stdout.trim_end() != want {
+        panic("gallery_demo --shot stdout 不符合预期\n期望: " + want + "\n实际: " + res2.stdout.trim_end() + "\nstderr:\n" + res2.stderr)
+    }
+    let bytes = read_bytes(shot) or { panic("读取 gallery.png 失败") }
+    if bytes.len() <= 3usize || bytes[0] != 137u8 || bytes[1] != 80u8 || bytes[2] != 78u8 || bytes[3] != 71u8 {
+        panic("截图不是 PNG")
+    }
+    if bytes.len() <= 5000usize {
+        panic("截图过小: " + to_string(bytes.len() as i64))
+    }
+    cleanup_dir(dir)
+}
+
+#[test]
+fn lxpf_window_e2e_presents_lxui_frame() {
+    let dir = temp_dir("window_e2e")
+    let demo = repo_root() + "/examples/window_e2e/main.lx"
+    let res = run_lx(dir, vec_of("run", demo), vec_of(), vec_of())
+    if res.code != 0i32 {
+        panic("window_e2e 失败\nstdout:\n" + res.stdout + "\nstderr:\n" + res.stderr)
+    }
+    let mut present = "-1"
+    if LX_OS == "macos" {
+        present = "0"
+    }
+    let expected = "present=" + present + " traffic=" + present + " current=" + present + " null_traffic=-1 invalid=-1,-1,-1 current_after=-1 active_ok=true active_null=0 cleared=0 destroyed=0\nwindow_e2e=ok"
+    if res.stdout.trim_end() != expected {
+        panic("window_e2e stdout 不符合预期\n期望:\n" + expected + "\n实际:\n" + res.stdout.trim_end() + "\nstderr:\n" + res.stderr)
+    }
+    cleanup_dir(dir)
+}
+
+#[test]
+fn app_runtime_window_runs_hooks_and_quits() {
+    let dir = temp_dir("app_runtime_window")
+    let demo = repo_root() + "/tests/fixtures/window_runtime/main.lx"
+    let res = run_lx(dir, vec_of("run", demo), vec_of(), vec_of())
+    if res.code != 0i32 {
+        panic("统一窗口运行时夹具运行失败\nstdout:\n" + res.stdout + "\nstderr:\n" + res.stderr)
+    }
+    if !res.stdout.contains("window_loop=ok") {
+        panic("未跑到 run_app_window 返回\nstdout:\n" + res.stdout + "\nstderr:\n" + res.stderr)
+    }
+    cleanup_dir(dir)
+}
+
+#[test]
+fn code_editor_metrics_demo_covers_metrics_and_selection_geometry() {
+    let mut expected: Vec<str> = Vec::new()
+    expected.push("code_editor_metrics=ok|col=0,1,1,3|utf8=0,1,4,5,5|corners=4,4,4,0")
+    demo_stdout_lines("code_editor_metrics_demo_covers_metrics_and_selection_geometry", "examples/code_editor_metrics_demo/main.lx", expected)
+}
+
+#[test]
+fn code_editor_demo_covers_selection_hit_ime_and_scale() {
+    let dir = temp_dir("code_editor_demo")
+    let demo = repo_root() + "/examples/code_editor_demo/main.lx"
+    let res = run_lx(dir, vec_of("run", demo), vec_of(), vec_of())
+    assert_any_line_prefix("code_editor_demo", res, "code_editor_demo=ok|rows=5|scales=4|ime_diff=")
+    cleanup_dir(dir)
+}
+
+#[test]
+fn code_editor_interaction_demo_covers_stateful_editing_and_dsl() {
+    let dir = temp_dir("code_editor_interaction_demo")
+    let demo = repo_root() + "/examples/code_editor_interaction_demo/main.lx"
+    let res = run_lx(dir, vec_of("run", demo), vec_of(), vec_of())
+    assert_any_line_prefix("code_editor_interaction_demo", res, "code_editor_interaction_demo=ok|lines=")
+    cleanup_dir(dir)
+}

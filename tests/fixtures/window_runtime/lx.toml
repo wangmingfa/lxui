@@ -1,0 +1,6 @@
+[package]
+name = "lxui-e2e-window-runtime"
+version = "0.1.0"
+
+[deps]
+lxui = { path = "../../.." }
