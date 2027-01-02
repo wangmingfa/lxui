@@ -18,6 +18,10 @@ jobs:
     name: lx check (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
+    env:
+      # 测试驱动/示例按 -O0 编译更快；子进程 lx run 也继承这个级别。
+      LX_OPT_LEVEL: "0"
+      LX_JOBS: "4"
     strategy:
       fail-fast: false
       matrix:
@@ -44,6 +48,14 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/bin/lx" --version
 
+      - name: 缓存 lx 编译产物
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/lx
+          key: lx-${{ runner.os }}-${{ matrix.arch }}-${{ github.run_id }}
+          restore-keys: |
+            lx-${{ runner.os }}-${{ matrix.arch }}-
+
       - name: 检查包源码
         run: lx check .
 
@@ -51,4 +63,4 @@ jobs:
         run: lx run examples/png_demo/main.lx
 
       - name: 端到端回归（lx test）
-        run: lx test tests/lxui_e2e.lx -j 2
+        run: lx test tests/lxui_e2e.lx -j 4
